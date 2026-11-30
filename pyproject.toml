@@ -62,7 +62,7 @@ dev = [
     "ruff==0.17.5",
     "rich>=15",
     "python-semantic-release>=10,<11",
-    "zizmor==1.32.0",
+    "zizmor==1.33.1",
 ]
 
 [tool.pytest.ini_options]
