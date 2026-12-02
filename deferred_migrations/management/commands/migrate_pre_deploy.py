@@ -20,7 +20,7 @@ from deferred_migrations.context import progress_output
 from deferred_migrations.locking import LockRetriesExhausted
 from deferred_migrations.locking import ddl_lock_timeout
 from deferred_migrations.locking import find_in_chain
-from deferred_migrations.locking import is_lock_timeout
+from deferred_migrations.locking import is_lock_conflict
 from deferred_migrations.locking import lock_retries_setting
 from deferred_migrations.locking import retry_delay_seconds
 from deferred_migrations.models import DeferredOperation
@@ -68,14 +68,15 @@ class Command(BaseCommand):
                     break
                 except LockRetriesExhausted as error:
                     raise CommandError(f"A non-atomic migration could not acquire a lock: {error}") from error
+                # A deadlock aborts the whole transaction of an atomic migration, so re-running migrate retries it from the start like a lock timeout.
                 except OperationalError as error:
-                    if not is_lock_timeout(error):
+                    if not is_lock_conflict(error):
                         raise
 
                     if attempt == attempts:
                         raise CommandError(f"Gave up after {attempts} attempts waiting for a lock: {error}") from error
 
-                    self.stdout.write(f"Lock timeout ({error}); retrying migrate (attempt {attempt + 1} of {attempts}).")
+                    self.stdout.write(f"Lock conflict ({error}); retrying migrate (attempt {attempt + 1} of {attempts}).")
                     time.sleep(retry_delay_seconds(attempt))
                 except ProgrammingError as error:
                     duplicate = find_in_chain(error, (psycopg_errors.DuplicateColumn, psycopg_errors.DuplicateTable))

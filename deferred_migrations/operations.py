@@ -11,6 +11,7 @@ from django.db.migrations.operations import AddConstraint
 from django.db.migrations.operations import AddField
 from django.db.migrations.operations import AlterField
 from django.db.migrations.operations import DeleteModel
+from django.db.migrations.operations import RemoveConstraint
 from django.db.migrations.operations import RemoveField
 from django.db.migrations.operations import RenameModel
 from django.db.migrations.operations.base import Operation
@@ -39,6 +40,7 @@ from deferred_migrations.schema import FK_SUFFIX
 from deferred_migrations.schema import check_compatibility_view_allowed
 from deferred_migrations.schema import column_exists
 from deferred_migrations.schema import column_is_not_null
+from deferred_migrations.schema import constraint_exists
 from deferred_migrations.schema import create_compatibility_view
 from deferred_migrations.schema import drop_column_sql
 from deferred_migrations.schema import drop_foreign_keys
@@ -598,3 +600,25 @@ class AddFieldConcurrently(NotInTransactionMixin, AddField):
 
     def describe(self) -> str:
         return f"Add field {self.name} to {self.model_name} without blocking writes"
+
+
+# A non-atomic migration interrupted after the drop is re-run from its first operation, where a plain RemoveConstraint would fail on the constraint it already dropped.
+class RemoveConstraintIfExists(RemoveConstraint):
+    def database_forwards(self, app_label: str, schema_editor: BaseDatabaseSchemaEditor, from_state: ProjectState, to_state: ProjectState) -> None:
+        model = from_state.apps.get_model(app_label, self.model_name)
+
+        if not schema_editor.collect_sql and not constraint_exists(schema_editor, model._meta.db_table, self.name):
+            return
+
+        super().database_forwards(app_label, schema_editor, from_state, to_state)
+
+    def database_backwards(self, app_label: str, schema_editor: BaseDatabaseSchemaEditor, from_state: ProjectState, to_state: ProjectState) -> None:
+        model = to_state.apps.get_model(app_label, self.model_name)
+
+        if not schema_editor.collect_sql and constraint_exists(schema_editor, model._meta.db_table, self.name):
+            return
+
+        super().database_backwards(app_label, schema_editor, from_state, to_state)
+
+    def describe(self) -> str:
+        return f"Remove constraint {self.name} from model {self.model_name} if it exists"

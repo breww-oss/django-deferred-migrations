@@ -38,6 +38,17 @@ def column_exists(schema_editor: BaseDatabaseSchemaEditor, table: str, column: s
         return column in {info.name for info in connection.introspection.get_table_description(cursor, table)}
 
 
+# Introspection lists indexes as well as pg_constraint rows, so this also finds a unique constraint Django builds as a unique index (one with a condition, expressions or opclasses).
+def constraint_exists(schema_editor: BaseDatabaseSchemaEditor, table: str, name: str) -> bool:
+    if not table_exists(schema_editor, table):
+        return False
+
+    connection = schema_editor.connection
+
+    with connection.cursor() as cursor:
+        return name in connection.introspection.get_constraints(cursor, table)
+
+
 def column_is_not_null(schema_editor: BaseDatabaseSchemaEditor, table: str, column: str) -> bool | None:
     if not table_exists(schema_editor, table):
         return None

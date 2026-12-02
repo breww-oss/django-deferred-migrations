@@ -17,7 +17,11 @@ class RewriteResult:
     problems: list[str] = field(default_factory=list)
 
 
-def rewrite_migration_source(source: str, remove_field_count: int, delete_model_count: int) -> RewriteResult:
+ATOMIC_TRUE = re.compile(r"^(?P<indent>[ \t]*)atomic = True\n", re.MULTILINE)
+ATOMIC_FALSE = re.compile(r"^[ \t]*atomic = False\n", re.MULTILINE)
+
+
+def rewrite_migration_source(source: str, remove_field_count: int, delete_model_count: int, remove_constraint_count: int = 0, make_non_atomic: bool = False) -> RewriteResult:
     problems: list[str] = []
     text = source
 
@@ -29,7 +33,11 @@ def rewrite_migration_source(source: str, remove_field_count: int, delete_model_
     if (remove_field_count or delete_model_count) and "SeparateDatabaseAndState" in text:
         return RewriteResult(source, False, ["The migration uses SeparateDatabaseAndState, which the deferred operations cannot be nested in; rewrite this migration by hand."])
 
-    replacements = {"migrations.RemoveField(": ("DeferredRemoveField(", remove_field_count), "migrations.DeleteModel(": ("DeferredDeleteModel(", delete_model_count)}
+    replacements = {
+        "migrations.RemoveField(": ("DeferredRemoveField(", remove_field_count),
+        "migrations.DeleteModel(": ("DeferredDeleteModel(", delete_model_count),
+        "migrations.RemoveConstraint(": ("RemoveConstraintIfExists(", remove_constraint_count),
+    }
     needed: set[str] = set()
 
     for old, (new, expected) in replacements.items():
@@ -55,6 +63,15 @@ def rewrite_migration_source(source: str, remove_field_count: int, delete_model_
             text = text[: match.end()] + "\n\n" + chr(10).join(f"from deferred_migrations.operations import {name}" for name in sorted(needed)) + text[match.end() :]
         else:
             return RewriteResult(source, False, ["Could not find `from django.db import migrations` to add the import after."])
+
+    if make_non_atomic and not ATOMIC_FALSE.search(text):
+        if match := ATOMIC_TRUE.search(text):
+            text = text[: match.start()] + f"{match.group('indent')}atomic = False\n" + text[match.end() :]
+        elif match := DEPENDENCIES_OPEN.search(text) or DEPENDENCIES_EMPTY.search(text):
+            indent = match.group("indent")
+            text = text[: match.start()] + f"{indent}atomic = False\n\n" + text[match.start() :]
+        else:
+            return RewriteResult(source, False, ["Could not find the dependencies list to add atomic = False before."])
 
     if DEPENDENCY_LINE not in text:
         if match := DEPENDENCIES_OPEN.search(text):

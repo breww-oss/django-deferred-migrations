@@ -1,0 +1,566 @@
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from io import StringIO
+
+import psycopg
+import pytest
+from django.core.management import CommandError
+from django.core.management import call_command
+from django.db import DatabaseError
+from django.db import OperationalError
+from django.db import connection
+from django.db import migrations
+from django.db import models
+from django.db.migrations.operations.base import Operation
+from django.db.migrations.state import ProjectState
+from django.db.migrations.writer import MigrationWriter
+from psycopg import errors as psycopg_errors
+from pytest_django import Settings
+
+from deferred_migrations.autofix import AutoFixer
+from deferred_migrations.locking import LockRetriesExhausted
+from deferred_migrations.locking import ddl_lock_timeout
+from deferred_migrations.locking import is_lock_conflict
+from deferred_migrations.locking import is_lock_timeout
+from deferred_migrations.management.commands import migrate_pre_deploy
+from deferred_migrations.models import DeferredOperation
+from deferred_migrations.operations import DeferredDeleteModel
+from deferred_migrations.operations import DeferredRemoveField
+from deferred_migrations.operations import RemoveConstraintIfExists
+from deferred_migrations.runner import execute_row
+from deferred_migrations.safety.rewrite import rewrite_migration_source
+from deferred_migrations.safety.walker import check_graph
+from tests.makemigrations_harness import TEST_APP
+from tests.makemigrations_harness import GeneratedMigrations
+from tests.makemigrations_harness import forget_test_models
+from tests.makemigrations_harness import run_makemigrations
+from tests.makemigrations_harness import widget_fields
+from tests.migration_helpers import apply_operations
+from tests.migration_helpers import column_names
+from tests.migration_helpers import define_test_model
+from tests.migration_helpers import unapply_operations
+from tests.safety_graph import build_graph
+from tests.safety_graph import make_migration
+
+# --- E107 -------------------------------------------------------------------------------------------------------------
+
+
+def e107_messages(operations: list, atomic: bool = True, **attributes: object) -> list[str]:
+    base = [
+        make_migration("deferred_migrations", "0001_initial", []),
+        make_migration(
+            "shop",
+            "0001_initial",
+            [
+                migrations.CreateModel("Account", [("id", models.BigAutoField(primary_key=True))]),
+                migrations.CreateModel("User", [("id", models.BigAutoField(primary_key=True))]),
+                migrations.CreateModel(
+                    "Report",
+                    [
+                        ("id", models.BigAutoField(primary_key=True)),
+                        ("account", models.ForeignKey("shop.Account", models.CASCADE)),
+                        ("created_by", models.ForeignKey("shop.User", models.CASCADE)),
+                        ("loose", models.ForeignKey("shop.User", models.CASCADE, db_constraint=False, related_name="+")),
+                        ("favourited_by", models.ManyToManyField("shop.User", related_name="favourites")),
+                        ("title", models.CharField(max_length=10)),
+                    ],
+                    options={"constraints": [models.UniqueConstraint(fields=["title"], name="report_title_uniq")]},
+                ),
+            ],
+        ),
+    ]
+    migration = make_migration("shop", "0002", operations, [("shop", "0001_initial"), ("deferred_migrations", "0001_initial")], atomic=atomic, **attributes)
+    findings = check_graph(build_graph([*base, migration]), lambda key: key == ("shop", "0002"), connection)
+    return [finding.message for finding in findings if finding.rule_id == "E107"]
+
+
+def test_e107_two_foreign_key_drops_in_one_transaction() -> None:
+    messages = e107_messages([DeferredRemoveField("report", "account"), DeferredRemoveField("report", "created_by")])
+
+    assert len(messages) == 2
+    assert all("drops a foreign key constraint in the same transaction as other DDL" in message for message in messages)
+    assert "Remove field account from report" in messages[0]
+    assert "Remove field created_by from report" in messages[1]
+
+
+# The production shape: reporting.0049 removed a constraint as well as its foreign keys.
+def test_e107_a_foreign_key_drop_followed_by_a_constraint_removal() -> None:
+    assert len(e107_messages([DeferredRemoveField("report", "account"), migrations.RemoveConstraint("report", "report_title_uniq")])) == 1
+
+
+# Earlier DDL holds its lock through the drop just as later DDL waits behind it.
+@pytest.mark.parametrize(
+    "earlier",
+    [
+        pytest.param(migrations.AddField("report", "note", models.TextField(null=True)), id="on the same table"),
+        pytest.param(migrations.AddField("account", "note", models.TextField(null=True)), id="on the referenced table"),
+        pytest.param(migrations.RemoveConstraint("report", "report_title_uniq"), id="a constraint removal"),
+    ],
+)
+def test_e107_a_foreign_key_drop_preceded_by_other_ddl(earlier: Operation) -> None:
+    assert len(e107_messages([earlier, DeferredRemoveField("report", "account")])) == 1
+
+
+def test_e107_a_many_to_many_removal_drops_both_through_foreign_keys() -> None:
+    messages = e107_messages([DeferredRemoveField("report", "favourited_by")])
+
+    assert len(messages) == 1
+    assert "drops 2 foreign key constraints" in messages[0]
+
+
+def test_e107_a_model_deletion_drops_every_foreign_key_it_has() -> None:
+    messages = e107_messages([DeferredDeleteModel("Report")])
+
+    assert len(messages) == 1
+    assert "drops 4 foreign key constraints" in messages[0]
+
+
+@pytest.mark.parametrize(
+    "operations",
+    [
+        pytest.param([DeferredRemoveField("report", "account")], id="a lone drop"),
+        pytest.param([migrations.AlterModelOptions("report", {"ordering": ["id"]}), DeferredRemoveField("report", "account")], id="only state changes precede"),
+        pytest.param([DeferredRemoveField("report", "account"), migrations.AlterModelOptions("report", {"ordering": ["id"]})], id="only state changes follow"),
+        pytest.param([DeferredRemoveField("report", "loose"), DeferredRemoveField("report", "title")], id="no constraint on the foreign key"),
+        pytest.param([DeferredRemoveField("report", "title"), migrations.AddField("report", "note", models.TextField(null=True))], id="not a foreign key"),
+    ],
+)
+def test_e107_is_not_reported_when_the_drop_is_the_only_ddl(operations: list) -> None:
+    assert e107_messages(operations) == []
+
+
+def test_e107_is_not_reported_outside_a_transaction() -> None:
+    assert e107_messages([DeferredRemoveField("report", "account"), DeferredRemoveField("report", "created_by"), RemoveConstraintIfExists("report", "report_title_uniq")], atomic=False) == []
+
+
+def test_e107_can_be_suppressed() -> None:
+    assert e107_messages([DeferredRemoveField("report", "account"), DeferredRemoveField("report", "created_by")], deploy_safety_allowed={"E107": "Nothing reads either table."}) == []
+
+
+def test_remove_constraint_if_exists_is_safe_in_a_non_atomic_migration() -> None:
+    base = [make_migration("shop", "0001_initial", [migrations.CreateModel("Report", [("id", models.BigAutoField(primary_key=True)), ("title", models.CharField(max_length=10))], options={"constraints": [models.UniqueConstraint(fields=["title"], name="report_title_uniq")]})])]
+
+    def rules(operation: migrations.RemoveConstraint) -> list[str]:
+        migration = make_migration("shop", "0002", [operation], [("shop", "0001_initial")], atomic=False)
+        return [finding.rule_id for finding in check_graph(build_graph([*base, migration]), lambda key: key == ("shop", "0002"), connection)]
+
+    assert rules(migrations.RemoveConstraint("report", "report_title_uniq")) == ["E106"]
+    assert rules(RemoveConstraintIfExists("report", "report_title_uniq")) == []
+
+
+# --- RemoveConstraintIfExists -----------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def constrained_state(shop_state: ProjectState) -> ProjectState:
+    return apply_operations(
+        "dm_shop",
+        shop_state,
+        [
+            migrations.AddConstraint("order", models.UniqueConstraint(fields=["reference"], name="order_reference_uniq")),
+            migrations.AddConstraint("order", models.UniqueConstraint(fields=["reference"], condition=models.Q(status="new"), name="order_new_reference_uniq")),
+            migrations.AddConstraint("order", models.CheckConstraint(condition=models.Q(amount__gte=0), name="order_amount_positive")),
+        ],
+        name="0002",
+    )
+
+
+def constraint_names(table: str) -> set[str]:
+    with connection.cursor() as cursor:
+        return set(connection.introspection.get_constraints(cursor, table))
+
+
+NAMES = ["order_reference_uniq", "order_new_reference_uniq", "order_amount_positive"]
+
+
+@pytest.mark.django_db
+def test_remove_constraint_if_exists_can_be_re_run_after_the_constraint_is_gone(constrained_state: ProjectState) -> None:
+    operations = [RemoveConstraintIfExists("order", name) for name in NAMES]
+    apply_operations("dm_shop", constrained_state, operations, atomic=False, name="0003")
+
+    # An interrupted non-atomic migration is re-run from its first operation, against a database where every drop already happened.
+    apply_operations("dm_shop", constrained_state, operations, atomic=False, name="0003")
+
+    assert not constraint_names("dm_shop_order") & set(NAMES)
+
+
+@pytest.mark.django_db
+def test_remove_constraint_if_exists_rolls_back_and_tolerates_a_constraint_already_restored(constrained_state: ProjectState) -> None:
+    operations = [RemoveConstraintIfExists("order", name) for name in NAMES]
+    apply_operations("dm_shop", constrained_state, operations, atomic=False, name="0003")
+    unapply_operations("dm_shop", constrained_state, operations, atomic=False, name="0003")
+
+    assert constraint_names("dm_shop_order") >= set(NAMES)
+
+    unapply_operations("dm_shop", constrained_state, operations, atomic=False, name="0003")
+
+    assert constraint_names("dm_shop_order") >= set(NAMES)
+
+
+@pytest.mark.django_db
+def test_remove_constraint_if_exists_matches_removeconstraint_in_sqlmigrate(constrained_state: ProjectState) -> None:
+    with connection.schema_editor(collect_sql=True, atomic=False) as editor:
+        RemoveConstraintIfExists("order", "order_reference_uniq").database_forwards("dm_shop", editor, constrained_state, constrained_state.clone())
+
+    with connection.schema_editor(collect_sql=True, atomic=False) as plain:
+        migrations.RemoveConstraint("order", "order_reference_uniq").database_forwards("dm_shop", plain, constrained_state, constrained_state.clone())
+
+    assert editor.collected_sql == plain.collected_sql
+
+
+def test_remove_constraint_if_exists_is_written_with_its_import() -> None:
+    migration = migrations.Migration("0003", "dm_shop")
+    migration.operations = [RemoveConstraintIfExists("order", "order_reference_uniq")]
+
+    source = MigrationWriter(migration).as_string()
+
+    assert "import deferred_migrations.operations" in source
+    assert "deferred_migrations.operations.RemoveConstraintIfExists(" in source
+
+
+# --- Deadlock retries -------------------------------------------------------------------------------------------------
+
+
+def test_a_deadlock_is_a_lock_conflict_but_not_a_lock_timeout() -> None:
+    error = DatabaseError("deadlock detected")
+    error.__cause__ = psycopg_errors.DeadlockDetected("deadlock detected")
+
+    assert is_lock_conflict(error)
+    assert not is_lock_timeout(error)
+
+
+@pytest.fixture
+def parent_and_child(scratch_tables: list[str]) -> None:
+    scratch_tables.extend(["dm_deadlock_child", "dm_deadlock_parent"])
+
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE dm_deadlock_parent (id integer PRIMARY KEY)")
+        cursor.execute("CREATE TABLE dm_deadlock_child (id integer, parent_id integer CONSTRAINT dm_deadlock_child_parent_fk REFERENCES dm_deadlock_parent (id))")
+
+
+# The shape of the production deadlock: the FK drop locks the child, then queues for the parent, which a request already holds while it waits on the child.
+def deadlock_the_fk_drop(release_after_seconds: float) -> tuple[threading.Thread, list[BaseException]]:
+    ready = threading.Event()
+    errors: list[BaseException] = []
+
+    def request() -> None:
+        try:
+            with psycopg.connect(**connection.get_connection_params()) as other:
+                # The request outlasts the migration's deadlock_timeout, so PostgreSQL picks the migration's statement as the victim.
+                other.execute("SET deadlock_timeout = '10s'")
+                other.execute("LOCK TABLE dm_deadlock_parent IN ACCESS SHARE MODE")
+                ready.set()
+                threading.Event().wait(0.3)
+                other.execute("SELECT * FROM dm_deadlock_child")
+                threading.Event().wait(release_after_seconds)
+                other.rollback()
+        except BaseException as error:
+            errors.append(error)
+            ready.set()
+
+    thread = threading.Thread(target=request)
+    thread.start()
+    assert ready.wait(5)
+    return thread, errors
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.usefixtures("parent_and_child")
+def test_a_non_atomic_fk_drop_chosen_as_the_deadlock_victim_is_retried(settings: Settings) -> None:
+    settings.DEFERRED_MIGRATIONS_DDL_LOCK_TIMEOUT = "5s"
+    settings.DEFERRED_MIGRATIONS_LOCK_RETRIES = 3
+    delays: list[float] = []
+
+    with connection.cursor() as cursor:
+        cursor.execute("SET deadlock_timeout = '200ms'")
+
+    request, errors = deadlock_the_fk_drop(release_after_seconds=0.2)
+
+    try:
+        with ddl_lock_timeout(connection, sleep=delays.append), connection.schema_editor(atomic=False) as editor:
+            editor.execute('ALTER TABLE "dm_deadlock_child" DROP CONSTRAINT "dm_deadlock_child_parent_fk"')
+    finally:
+        request.join(10)
+
+    assert errors == []
+    assert len(delays) == 1
+
+    with connection.cursor() as cursor:
+        assert "dm_deadlock_child_parent_fk" not in connection.introspection.get_constraints(cursor, "dm_deadlock_child")
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.usefixtures("parent_and_child")
+def test_a_deadlock_on_every_attempt_still_ends_in_lock_retries_exhausted(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings.DEFERRED_MIGRATIONS_LOCK_RETRIES = 2
+    deadlock = psycopg_errors.DeadlockDetected("deadlock detected")
+
+    def always_deadlocks(self: object, sql: object, params: object = ()) -> None:
+        raise DatabaseError("deadlock detected") from deadlock
+
+    monkeypatch.setattr(connection.SchemaEditorClass, "execute", always_deadlocks)
+
+    with pytest.raises(LockRetriesExhausted) as caught, ddl_lock_timeout(connection, sleep=lambda seconds: None), connection.schema_editor(atomic=False) as editor:
+        editor.execute('ALTER TABLE "dm_deadlock_child" DROP CONSTRAINT "dm_deadlock_child_parent_fk"')
+
+    assert caught.value.attempts == 2
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.usefixtures("parent_and_child")
+def test_a_deadlock_inside_a_transaction_is_not_retried(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    deadlock = psycopg_errors.DeadlockDetected("deadlock detected")
+    calls: list[object] = []
+
+    def always_deadlocks(self: object, sql: object, params: object = ()) -> None:
+        calls.append(sql)
+        raise DatabaseError("deadlock detected") from deadlock
+
+    monkeypatch.setattr(connection.SchemaEditorClass, "execute", always_deadlocks)
+
+    with pytest.raises(DatabaseError), ddl_lock_timeout(connection, sleep=lambda seconds: pytest.fail("retried inside a transaction")), connection.schema_editor(atomic=True) as editor:
+        editor.execute('ALTER TABLE "dm_deadlock_child" DROP CONSTRAINT "dm_deadlock_child_parent_fk"')
+
+    assert len(calls) == 1
+
+
+# --- makemigrations ---------------------------------------------------------------------------------------------------
+
+
+def define_owned_widget() -> None:
+    define_test_model("Owner", {"name": models.CharField(max_length=50)})
+    define_test_model("Buyer", {"name": models.CharField(max_length=50)})
+    fields = widget_fields(owner=models.ForeignKey(f"{TEST_APP}.Owner", models.CASCADE, null=True), buyer=models.ForeignKey(f"{TEST_APP}.Buyer", models.CASCADE, null=True))
+    define_test_model("Widget", fields, {"constraints": [models.UniqueConstraint(fields=["name"], name="widget_name_uniq")]})
+
+
+def set_up_owned_widget(generated_app: GeneratedMigrations) -> None:
+    define_owned_widget()
+    run_makemigrations(interactive=False)
+    forget_test_models()
+
+
+def operation_names(generated_app: GeneratedMigrations, name: str) -> list[str]:
+    return [type(operation).__name__ for operation in generated_app.load(name).operations]
+
+
+@pytest.mark.django_db
+def test_a_migration_of_only_removals_drops_its_foreign_keys_outside_a_transaction(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    define_test_model("Owner", {"name": models.CharField(max_length=50)})
+    define_test_model("Buyer", {"name": models.CharField(max_length=50)})
+    define_test_model("Widget", widget_fields())
+
+    output = run_makemigrations(interactive=False)
+
+    removal = generated_app.names()[-1]
+    written = generated_app.load(removal)
+    assert written.atomic is False
+    assert sorted(operation_names(generated_app, removal)) == ["DeferredRemoveField", "DeferredRemoveField", "RemoveConstraintIfExists"]
+    assert "drops its foreign keys in a non-atomic migration" in output
+    assert "0 findings need a manual fix" in output
+
+
+@pytest.mark.django_db
+def test_a_foreign_key_drop_followed_by_other_ddl_moves_to_a_non_atomic_follow_up(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    define_test_model("Owner", {"name": models.CharField(max_length=50)})
+    define_test_model("Buyer", {"name": models.CharField(max_length=50)})
+    define_test_model("Widget", widget_fields(buyer=models.ForeignKey(f"{TEST_APP}.Buyer", models.CASCADE, null=True), extra=models.TextField(null=True)), {"constraints": [models.UniqueConstraint(fields=["name"], name="widget_name_uniq")]})
+
+    output = run_makemigrations(interactive=False)
+
+    original, follow_up = generated_app.names()[-2:]
+    assert generated_app.load(original).atomic is True
+    assert "DeferredRemoveField" not in operation_names(generated_app, original)
+    assert "AddField" in operation_names(generated_app, original)
+    assert operation_names(generated_app, follow_up) == ["DeferredRemoveField"]
+    assert generated_app.load(follow_up).atomic is False
+    assert set(generated_app.load(follow_up).dependencies) == {(TEST_APP, original), ("deferred_migrations", "0001_initial")}
+    assert follow_up.endswith("_remove_widget_owner_foreign_keys")
+    assert generated_app.max_migration() == follow_up
+    assert "0 findings need a manual fix" in output
+
+
+@pytest.mark.django_db
+def test_deleting_the_referenced_model_moves_with_the_foreign_key_drop(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    define_test_model("Buyer", {"name": models.CharField(max_length=50)})
+    define_test_model("Widget", widget_fields(buyer=models.ForeignKey(f"{TEST_APP}.Buyer", models.CASCADE, null=True), extra=models.TextField(null=True)), {"constraints": [models.UniqueConstraint(fields=["name"], name="widget_name_uniq")]})
+
+    output = run_makemigrations(interactive=False)
+
+    original, follow_up = generated_app.names()[-2:]
+    assert "AddField" in operation_names(generated_app, original)
+    # The Owner table must outlive the foreign key that points at it, or the state Django renders between them is broken.
+    assert operation_names(generated_app, follow_up) == ["DeferredRemoveField", "DeferredDeleteModel"]
+    assert "0 findings need a manual fix" in output
+
+
+# An AlterField of another field on the same model does not need the removal to have run, so it stays atomic while the drop moves.
+@pytest.mark.django_db
+def test_a_change_to_another_field_on_the_same_model_stays_behind_when_the_drop_moves(generated_app: GeneratedMigrations) -> None:
+    define_test_model("Owner", {"name": models.CharField(max_length=50)})
+    define_test_model("Widget", widget_fields(owner=models.ForeignKey(f"{TEST_APP}.Owner", models.CASCADE, null=True)))
+    run_makemigrations(interactive=False)
+    forget_test_models()
+    define_test_model("Owner", {"name": models.CharField(max_length=50)})
+    define_test_model("Widget", widget_fields(name=models.CharField(max_length=60)))
+
+    output = run_makemigrations(interactive=False)
+
+    original, follow_up = generated_app.names()[-2:]
+    assert generated_app.load(original).atomic is True
+    assert operation_names(generated_app, original) == ["AlterField"]
+    assert generated_app.load(follow_up).atomic is False
+    assert operation_names(generated_app, follow_up) == ["DeferredRemoveField"]
+    assert "0 findings need a manual fix" in output
+
+
+# A RunPython after the drop may read the column, so the fixer cannot move the drop past it and says so; E107 is then left for a person.
+@pytest.mark.django_db
+def test_hand_written_code_after_the_drop_leaves_it_for_a_person(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    define_test_model("Owner", {"name": models.CharField(max_length=50)})
+    define_test_model("Buyer", {"name": models.CharField(max_length=50)})
+    define_test_model("Widget", widget_fields(extra=models.TextField(null=True)))
+    changes = {TEST_APP: [make_generated_migration([DeferredRemoveField("widget", "owner"), DeferredRemoveField("widget", "buyer"), migrations.RunPython(migrations.RunPython.noop), migrations.AddField("widget", "extra", models.TextField(null=True))], generated_app)]}
+
+    report = AutoFixer(changes, connection).run()
+
+    assert changes[TEST_APP][0].atomic is True
+    assert any("left in an atomic migration" in note and "hand-written" in note for note in report.notes)
+    assert "E107" in {finding.rule_id for finding in report.findings}
+
+
+def make_generated_migration(operations: list[Operation], generated_app: GeneratedMigrations) -> migrations.Migration:
+    latest = generated_app.names()[-1]
+    migration = migrations.Migration("0099_hand_written", TEST_APP)
+    migration.operations = operations
+    migration.dependencies = [(TEST_APP, latest), ("deferred_migrations", "0001_initial")]
+    return migration
+
+
+# The guard on the fixer itself: a migration it took out of a transaction must never fail a re-run.
+@pytest.mark.django_db
+def test_the_fixer_refuses_to_write_a_non_atomic_migration_that_cannot_be_re_run(generated_app: GeneratedMigrations, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_up_owned_widget(generated_app)
+    changes = {TEST_APP: [make_generated_migration([DeferredRemoveField("widget", "owner"), migrations.AddField("widget", "extra", models.TextField(null=True))], generated_app)]}
+    # Simulate a bug that judged every operation re-runnable.
+    monkeypatch.setattr("deferred_migrations.autofix.is_safe_to_rerun", lambda operation: True)
+
+    with pytest.raises(CommandError, match="cannot be re-run safely"):
+        AutoFixer(changes, connection).run()
+
+
+# --- fix_deploy_safety ------------------------------------------------------------------------------------------------
+
+HAND_WRITTEN = """from django.db import migrations
+
+
+class Migration(migrations.Migration):
+    dependencies = [
+        ("reporting", "0048_previous"),
+    ]
+
+    operations = [
+        migrations.RemoveConstraint(
+            model_name="report",
+            name="report_title_uniq",
+        ),
+        migrations.RemoveField(
+            model_name="report",
+            name="brewery",
+        ),
+        migrations.RemoveField(
+            model_name="report",
+            name="created_by",
+        ),
+    ]
+"""
+
+
+def test_rewrite_makes_the_migration_non_atomic_and_the_constraint_removal_rerun_safe() -> None:
+    result = rewrite_migration_source(HAND_WRITTEN, remove_field_count=2, delete_model_count=0, remove_constraint_count=1, make_non_atomic=True)
+
+    assert result.problems == []
+    assert "    atomic = False\n\n    dependencies = [\n" in result.source
+    assert "RemoveConstraintIfExists(\n" in result.source
+    assert "migrations.RemoveConstraint(" not in result.source
+    assert "from deferred_migrations.operations import RemoveConstraintIfExists\n" in result.source
+
+    again = rewrite_migration_source(result.source, remove_field_count=0, delete_model_count=0, make_non_atomic=True)
+
+    assert not again.changed
+
+
+def test_rewrite_turns_an_explicit_atomic_true_off() -> None:
+    source = HAND_WRITTEN.replace("    dependencies = [", "    atomic = True\n\n    dependencies = [")
+
+    result = rewrite_migration_source(source, remove_field_count=2, delete_model_count=0, remove_constraint_count=1, make_non_atomic=True)
+
+    assert "atomic = True" not in result.source
+    assert result.source.count("atomic = False") == 1
+
+
+# --- Deadlock retries outside the schema editor -----------------------------------------------------------------------
+
+
+def deadlock_error() -> OperationalError:
+    error = OperationalError("deadlock detected")
+    error.__cause__ = psycopg_errors.DeadlockDetected("deadlock detected")
+    return error
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.usefixtures("test_app")
+def test_migrate_pre_deploy_re_runs_migrate_after_a_deadlock(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings.DEFERRED_MIGRATIONS_LOCK_RETRIES = 3
+    monkeypatch.setattr("deferred_migrations.management.commands.migrate_pre_deploy.retry_delay_seconds", lambda attempt: 0)
+    real = migrate_pre_deploy.ddl_lock_timeout
+    attempts: list[int] = []
+
+    # An atomic migration's deadlock rolls its whole transaction back, which reaches the command as an OperationalError.
+    @contextmanager
+    def deadlocks_once(database: object) -> Iterator[None]:
+        attempts.append(1)
+
+        if len(attempts) == 1:
+            raise deadlock_error()
+
+        with real(database):
+            yield
+
+    monkeypatch.setattr(migrate_pre_deploy, "ddl_lock_timeout", deadlocks_once)
+    output = StringIO()
+
+    call_command("migrate_pre_deploy", stdout=output)
+
+    assert len(attempts) == 2
+    assert "Lock conflict" in output.getvalue()
+    assert "retrying migrate (attempt 2 of 3)" in output.getvalue()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.usefixtures("parent_and_child")
+def test_the_post_deploy_runner_retries_a_deadlocked_drop(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings.DEFERRED_MIGRATIONS_LOCK_RETRIES = 3
+    row = DeferredOperation(app_label="dm", migration_name="0002", operation_index=0, sequence=0, kind=DeferredOperation.Kind.DROP_COLUMN, table_name="dm_deadlock_child", column_name="parent_id", sql='ALTER TABLE "dm_deadlock_child" DROP COLUMN IF EXISTS "parent_id"')
+    original = connection.SchemaEditorClass.execute
+    calls: list[object] = []
+
+    def deadlocks_once(self: object, sql: object, params: object = ()) -> None:
+        calls.append(sql)
+
+        if len(calls) == 1:
+            raise deadlock_error()
+
+        return original(self, sql, params)
+
+    monkeypatch.setattr(connection.SchemaEditorClass, "execute", deadlocks_once)
+    delays: list[float] = []
+
+    assert execute_row(connection, row, delays.append) is None
+    assert len(delays) == 1
+    assert "parent_id" not in column_names("dm_deadlock_child")

@@ -1,5 +1,6 @@
 import re
 from collections.abc import Callable
+from collections.abc import Iterable
 from dataclasses import replace
 
 from django.contrib.postgres.operations import AddConstraintNotValid
@@ -25,6 +26,7 @@ from django.db.migrations.operations import RunPython
 from django.db.migrations.operations import RunSQL
 from django.db.migrations.operations import SeparateDatabaseAndState
 from django.db.migrations.operations.base import Operation
+from django.db.migrations.state import ModelState
 from django.db.models import GeneratedField
 from django.db.models import Value
 from django.db.models.fields import NOT_PROVIDED
@@ -43,6 +45,7 @@ from deferred_migrations.operations import DeferredRemoveField
 from deferred_migrations.operations import DeferredRenameModel
 from deferred_migrations.operations import InstallColumnSync
 from deferred_migrations.operations import InstallNotNullFill
+from deferred_migrations.operations import RemoveConstraintIfExists
 from deferred_migrations.operations import SetNotNull
 from deferred_migrations.safety.findings import RULE_IDS
 from deferred_migrations.safety.findings import Finding
@@ -59,7 +62,71 @@ QUEUE_OPERATIONS = (DeferredRemoveField, DeferredDeleteModel, DeferredRenameMode
 
 CONCURRENT_OPERATIONS = (DjangoAddIndexConcurrently, RemoveIndexConcurrently, AddFieldConcurrently, AddConstraintConcurrently)
 # Django's own AddIndexConcurrently is left out: it fails on a re-run once its index exists.
-RERUN_SAFE_OPERATIONS = (AddIndexConcurrently, AddFieldConcurrently, AddConstraintConcurrently, RemoveIndexConcurrently, ValidateConstraint, BackfillColumnSync, BackfillNotNull, SetNotNull, DeferredRemoveField, DeferredDeleteModel, RunSQL, RunPython, AlterModelOptions, AlterModelManagers)
+RERUN_SAFE_OPERATIONS = (
+    AddIndexConcurrently,
+    AddFieldConcurrently,
+    AddConstraintConcurrently,
+    RemoveIndexConcurrently,
+    ValidateConstraint,
+    BackfillColumnSync,
+    BackfillNotNull,
+    SetNotNull,
+    DeferredRemoveField,
+    DeferredDeleteModel,
+    RemoveConstraintIfExists,
+    RunSQL,
+    RunPython,
+    AlterModelOptions,
+    AlterModelManagers,
+)
+
+
+# Operations that change no schema, so they take no lock that could be held while a foreign key is dropped.
+STATE_ONLY_OPERATIONS = (AlterModelOptions, AlterModelManagers)
+
+
+def foreign_keys_on(field: Field) -> int:
+    if isinstance(field, models.ManyToManyField):
+        # An auto-created through table has a constrained foreign key to each side; an explicit through model is removed on its own.
+        return 2 if field.remote_field.through is None and field.remote_field.db_constraint else 0
+
+    return 1 if isinstance(field, models.ForeignKey) and field.db_constraint else 0
+
+
+# The foreign key constraints a removal drops (a deferred one pre-deploy). Each drop takes an ACCESS EXCLUSIVE lock on the referenced table too, because the constraint's triggers live there.
+def foreign_keys_dropped(operation: Operation, model_state: ModelState | None) -> int:
+    if model_state is None:
+        return 0
+
+    if isinstance(operation, RemoveField):
+        field = model_state.fields.get(operation.name)
+        return 0 if field is None else foreign_keys_on(field)
+
+    if isinstance(operation, DeleteModel):
+        return sum(foreign_keys_on(field) for field in model_state.fields.values())
+
+    return 0
+
+
+def changes_schema(operation: Operation) -> bool:
+    if isinstance(operation, SeparateDatabaseAndState):
+        return any(changes_schema(nested) for nested in operation.database_operations)
+
+    return not isinstance(operation, STATE_ONLY_OPERATIONS)
+
+
+# Why a deferred removal in an atomic migration can deadlock, or None when its foreign key drop is the only lock-taking work in the transaction.
+# DDL before the drop matters as much as DDL after it: either way the transaction holds one table's lock while it waits for another's.
+def foreign_key_drop_problem(operation: Operation, model_state: ModelState | None, others: Iterable[Operation]) -> str | None:
+    dropped = foreign_keys_dropped(operation, model_state)
+
+    if dropped > 1:
+        return f"drops {dropped} foreign key constraints in one transaction"
+
+    if dropped == 1 and any(changes_schema(other) for other in others):
+        return "drops a foreign key constraint in the same transaction as other DDL"
+
+    return None
 
 
 def is_safe_to_rerun(operation: Operation) -> bool:
@@ -475,6 +542,38 @@ def concurrent_in_transaction_rule(context: OperationContext) -> list[Finding]:
     return []
 
 
+def deferred_removal_model(context: OperationContext) -> ModelState | None:
+    operation = context.operation
+
+    if isinstance(operation, DeferredRemoveField):
+        return context.before_models.get(model_key(context))
+
+    if isinstance(operation, DeferredDeleteModel):
+        return context.before_models.get((context.app_label, operation.name_lower))
+
+    return None
+
+
+# Inside one transaction every lock is held until COMMIT, so a foreign key drop's lock on the referenced table is still held while later DDL queues for its own locks. Requests that take the same tables in the other order deadlock with it, and a deadlock inside a transaction is never retried.
+def foreign_key_drop_rule(context: OperationContext) -> list[Finding]:
+    operation = context.operation
+
+    if not context.migration.migration.atomic or context.nested or not isinstance(operation, (DeferredRemoveField, DeferredDeleteModel)):
+        return []
+
+    others = [other for index, other in enumerate(context.migration.migration.operations) if index != context.index]
+
+    if (problem := foreign_key_drop_problem(operation, deferred_removal_model(context), others)) is None:
+        return []
+
+    return [
+        context.finding(
+            "E107",
+            f"{operation.describe()} {problem}. Each foreign key drop also locks the referenced table, and a transaction holds every lock until it commits, so requests that lock the same tables in another order deadlock with it; retrying the whole migration usually meets the same requests again. Set atomic = False on the migration (makemigrations does this automatically), using RemoveConstraintIfExists for any RemoveConstraint, or move the other operations to a separate migration.",
+        )
+    ]
+
+
 # A non-atomic migration interrupted part-way is re-run from its first operation, so each operation must tolerate its own work already being done.
 def rerun_safety_rule(context: MigrationContext) -> list[Finding]:
     if context.migration.atomic:
@@ -538,5 +637,6 @@ OPERATION_RULES: list[Callable[[OperationContext], list[Finding]]] = [
     table_rewrite_rule,
     rename_written_as_removal_rule,
     concurrent_in_transaction_rule,
+    foreign_key_drop_rule,
 ]
 MIGRATION_RULES: list[Callable[[MigrationContext], list[Finding]]] = [queue_dependency_rule, suppression_rule, rerun_safety_rule]
