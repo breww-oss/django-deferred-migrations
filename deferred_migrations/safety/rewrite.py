@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from dataclasses import field
 
 DEPENDENCY_LINE = '("deferred_migrations", "0001_initial"),'
+DIRECT_CONSTRAINT_IMPORT = re.compile(r"^from django\.db\.migrations(?:\.operations)?(?:\.\w+)? import .*\bRemoveConstraint\b", re.MULTILINE)
 DIRECT_IMPORT = re.compile(r"^from django\.db\.migrations(?:\.operations)?(?:\.\w+)? import .*\b(RemoveField|DeleteModel)\b", re.MULTILINE)
 PACKAGE_IMPORT = re.compile(r"^from deferred_migrations\.operations import (?P<names>.+)$", re.MULTILINE)
 DJANGO_IMPORT = re.compile(r"^from django\.db import .*\bmigrations\b.*$", re.MULTILINE)
@@ -37,6 +38,10 @@ def rewrite_migration_source(source: str, remove_field_count: int, delete_model_
 
     # A RemoveConstraint only needs rewriting when the migration leaves its transaction; an atomic one keeps it as written.
     if make_non_atomic:
+        # The rewrite matches the text migrations.RemoveConstraint(, so a directly imported RemoveConstraint( call would be missed while a comment quoting the text could make the count look right.
+        if DIRECT_CONSTRAINT_IMPORT.search(text):
+            return RewriteResult(source, False, ["RemoveConstraint is imported directly; rewrite this migration by hand."])
+
         replacements["migrations.RemoveConstraint("] = ("RemoveConstraintIfExists(", remove_constraint_count)
     needed: set[str] = set()
 

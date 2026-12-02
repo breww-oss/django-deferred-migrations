@@ -953,3 +953,35 @@ def test_rewrite_ignores_an_atomic_keyword_inside_an_operation() -> None:
     assert result.problems == []
     assert "    atomic = False\n\n    dependencies = [" in result.source
     assert "            atomic=True,\n" in result.source
+
+
+# A CHECK constraint and an ordinary index can share a name; the index must not make a dropped CHECK look present, on a re-run or a rollback.
+@pytest.mark.django_db
+def test_an_index_sharing_a_check_constraints_name_does_not_hide_its_removal(constrained_state: ProjectState) -> None:
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE INDEX order_amount_positive ON dm_shop_order (amount)")
+
+    operations = [RemoveConstraintIfExists("order", "order_amount_positive")]
+    apply_operations("dm_shop", constrained_state, operations, atomic=False, name="0003")
+    apply_operations("dm_shop", constrained_state, operations, atomic=False, name="0003")
+
+    with connection.cursor() as cursor:
+        assert connection.introspection.get_constraints(cursor, "dm_shop_order")["order_amount_positive"]["check"] is False
+
+    unapply_operations("dm_shop", constrained_state, operations, atomic=False, name="0003")
+
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM pg_constraint WHERE conname = 'order_amount_positive' AND contype = 'c'")
+        assert cursor.fetchone()[0] == 1
+
+
+def test_rewrite_refuses_a_directly_imported_remove_constraint_when_making_a_migration_non_atomic() -> None:
+    source = HAND_WRITTEN.replace("from django.db import migrations\n", "from django.db import migrations\nfrom django.db.migrations import RemoveConstraint\n")
+
+    result = rewrite_migration_source(source, remove_field_count=2, delete_model_count=0, remove_constraint_count=1, make_non_atomic=True)
+
+    assert result.source == source
+    assert result.problems == ["RemoveConstraint is imported directly; rewrite this migration by hand."]
+
+    # An atomic migration leaves its RemoveConstraint alone, so the import does not matter there.
+    assert rewrite_migration_source(source, remove_field_count=2, delete_model_count=0).problems == []

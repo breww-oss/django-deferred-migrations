@@ -607,7 +607,7 @@ class RemoveConstraintIfExists(RemoveConstraint):
     def database_forwards(self, app_label: str, schema_editor: BaseDatabaseSchemaEditor, from_state: ProjectState, to_state: ProjectState) -> None:
         model = from_state.apps.get_model(app_label, self.model_name)
 
-        if not schema_editor.collect_sql and not constraint_exists(schema_editor, model._meta.db_table, self.name):
+        if not schema_editor.collect_sql and not self.exists(schema_editor, model, from_state, app_label):
             return
 
         super().database_forwards(app_label, schema_editor, from_state, to_state)
@@ -615,10 +615,15 @@ class RemoveConstraintIfExists(RemoveConstraint):
     def database_backwards(self, app_label: str, schema_editor: BaseDatabaseSchemaEditor, from_state: ProjectState, to_state: ProjectState) -> None:
         model = to_state.apps.get_model(app_label, self.model_name)
 
-        if not schema_editor.collect_sql and constraint_exists(schema_editor, model._meta.db_table, self.name):
+        if not schema_editor.collect_sql and self.exists(schema_editor, model, to_state, app_label):
             return
 
         super().database_backwards(app_label, schema_editor, from_state, to_state)
+
+    # state is whichever side of the operation still has the constraint, so its kind decides whether an index can stand for it.
+    def exists(self, schema_editor: BaseDatabaseSchemaEditor, model: type[models.Model], state: ProjectState, app_label: str) -> bool:
+        constraint = state.models[app_label, self.model_name_lower].get_constraint_by_name(self.name)
+        return constraint_exists(schema_editor, model._meta.db_table, self.name, include_indexes=not isinstance(constraint, models.CheckConstraint))
 
     def describe(self) -> str:
         return f"Remove constraint {self.name} from model {self.model_name} if it exists"

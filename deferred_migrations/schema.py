@@ -38,16 +38,20 @@ def column_exists(schema_editor: BaseDatabaseSchemaEditor, table: str, column: s
         return column in {info.name for info in connection.introspection.get_table_description(cursor, table)}
 
 
-# Checks pg_constraint and the table's indexes, so this also finds a unique constraint Django builds as a unique index (one with a condition, expressions or opclasses).
+# Checks pg_constraint and, unless include_indexes is off, the table's indexes, so this also finds a unique constraint Django builds as a unique index (one with a condition, expressions or opclasses).
+# A CHECK constraint is never an index, so its lookup leaves indexes out: an ordinary index that happens to share its name would otherwise make a dropped CHECK look present.
 # The table is resolved by to_regclass from the name Django quotes into its DDL, so a schema-qualified db_table such as '"billing"."orders"' finds the same relation the DDL acts on.
-def constraint_exists(schema_editor: BaseDatabaseSchemaEditor, table: str, name: str) -> bool:
+def constraint_exists(schema_editor: BaseDatabaseSchemaEditor, table: str, name: str, include_indexes: bool = True) -> bool:
     relation = schema_editor.quote_name(table)
+    sql = "SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass(%s) AND conname = %s)"
+    params: list[object] = [relation, name]
+
+    if include_indexes:
+        sql += " OR EXISTS (SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE i.indrelid = to_regclass(%s) AND ic.relname = %s)"
+        params += [relation, name]
 
     with schema_editor.connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass(%s) AND conname = %s) OR EXISTS (SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE i.indrelid = to_regclass(%s) AND ic.relname = %s)",
-            [relation, name, relation, name],
-        )
+        cursor.execute(sql, params)
         return cursor.fetchone()[0]
 
 
