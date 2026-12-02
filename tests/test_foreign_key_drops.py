@@ -14,6 +14,7 @@ from django.db import connection
 from django.db import migrations
 from django.db import models
 from django.db.migrations.operations.base import Operation
+from django.db.migrations.state import ModelState
 from django.db.migrations.state import ProjectState
 from django.db.migrations.writer import MigrationWriter
 from psycopg import errors as psycopg_errors
@@ -21,6 +22,7 @@ from pytest_django import Settings
 
 from deferred_migrations import backfill
 from deferred_migrations.autofix import AutoFixer
+from deferred_migrations.autofix import ForeignKeyDrop
 from deferred_migrations.locking import LockRetriesExhausted
 from deferred_migrations.locking import ddl_lock_timeout
 from deferred_migrations.locking import is_lock_conflict
@@ -32,7 +34,9 @@ from deferred_migrations.operations import DeferredRemoveField
 from deferred_migrations.operations import RemoveConstraintIfExists
 from deferred_migrations.runner import execute_row
 from deferred_migrations.safety.rewrite import rewrite_migration_source
+from deferred_migrations.safety.rules import foreign_keys_dropped
 from deferred_migrations.safety.walker import check_graph
+from deferred_migrations.schema import constraint_exists
 from tests.makemigrations_harness import TEST_APP
 from tests.makemigrations_harness import GeneratedMigrations
 from tests.makemigrations_harness import forget_test_models
@@ -257,19 +261,27 @@ def parent_and_child(scratch_tables: list[str]) -> None:
         cursor.execute("CREATE TABLE dm_deadlock_child (id integer, parent_id integer CONSTRAINT dm_deadlock_child_parent_fk REFERENCES dm_deadlock_parent (id))")
 
 
-# The shape of the production deadlock: the FK drop locks the child, then queues for the parent, which a request already holds while it waits on the child.
-def deadlock_the_fk_drop(release_after_seconds: float) -> tuple[threading.Thread, list[BaseException]]:
+# The shape of the production deadlock: the FK drop locks the child, then queues for the parent, which a request already holds; the request then asks for the child.
+# The request only asks once the migration is seen waiting on a lock, so the cycle exists before the migration's deadlock check runs, and the request's much longer deadlock_timeout makes the migration the victim.
+def deadlock_the_fk_drop(migration_pid: int, release_after_seconds: float) -> tuple[threading.Thread, list[BaseException]]:
     ready = threading.Event()
     errors: list[BaseException] = []
 
     def request() -> None:
         try:
             with psycopg.connect(**connection.get_connection_params()) as other:
-                # The request outlasts the migration's deadlock_timeout, so PostgreSQL picks the migration's statement as the victim.
                 other.execute("SET deadlock_timeout = '10s'")
                 other.execute("LOCK TABLE dm_deadlock_parent IN ACCESS SHARE MODE")
                 ready.set()
-                threading.Event().wait(0.3)
+
+                for _ in range(500):
+                    if other.execute("SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = %s", [migration_pid]).fetchone()[0]:
+                        break
+
+                    threading.Event().wait(0.01)
+                else:
+                    raise AssertionError("the migration never waited on the parent's lock")
+
                 other.execute("SELECT * FROM dm_deadlock_child")
                 threading.Event().wait(release_after_seconds)
                 other.rollback()
@@ -285,15 +297,31 @@ def deadlock_the_fk_drop(release_after_seconds: float) -> tuple[threading.Thread
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.usefixtures("parent_and_child")
-def test_a_non_atomic_fk_drop_chosen_as_the_deadlock_victim_is_retried(settings: Settings) -> None:
+def test_a_non_atomic_fk_drop_chosen_as_the_deadlock_victim_is_retried(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
     settings.DEFERRED_MIGRATIONS_DDL_LOCK_TIMEOUT = "5s"
     settings.DEFERRED_MIGRATIONS_LOCK_RETRIES = 3
     delays: list[float] = []
+    attempts: list[type[BaseException] | None] = []
+    original = connection.SchemaEditorClass.execute
+
+    # Records how each attempt ended, so the test fails if the retry followed anything but a real deadlock (a lock timeout would be retried too).
+    def recording(self: object, sql: object, params: object = ()) -> None:
+        try:
+            original(self, sql, params)
+        except DatabaseError as error:
+            attempts.append(type(error.__cause__))
+            raise
+
+        attempts.append(None)
+
+    monkeypatch.setattr(connection.SchemaEditorClass, "execute", recording)
 
     with connection.cursor() as cursor:
-        cursor.execute("SET deadlock_timeout = '200ms'")
+        cursor.execute("SET deadlock_timeout = '1s'")
+        cursor.execute("SELECT pg_backend_pid()")
+        migration_pid = cursor.fetchone()[0]
 
-    request, errors = deadlock_the_fk_drop(release_after_seconds=0.2)
+    request, errors = deadlock_the_fk_drop(migration_pid, release_after_seconds=0.2)
 
     try:
         with ddl_lock_timeout(connection, sleep=delays.append), connection.schema_editor(atomic=False) as editor:
@@ -302,10 +330,26 @@ def test_a_non_atomic_fk_drop_chosen_as_the_deadlock_victim_is_retried(settings:
         request.join(10)
 
     assert errors == []
+    assert attempts == [psycopg_errors.DeadlockDetected, None]
     assert len(delays) == 1
 
     with connection.cursor() as cursor:
         assert "dm_deadlock_child_parent_fk" not in connection.introspection.get_constraints(cursor, "dm_deadlock_child")
+
+
+# A deadlocked concurrent build leaves an INVALID index, which re-running the statement alone would skip, so it is never retried in place.
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.usefixtures("parent_and_child")
+def test_a_deadlocked_concurrent_build_is_not_retried_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    def deadlocks(self: object, sql: object, params: object = ()) -> None:
+        raise deadlock_error()
+
+    monkeypatch.setattr(connection.SchemaEditorClass, "execute", deadlocks)
+
+    with pytest.raises(OperationalError) as caught, ddl_lock_timeout(connection, sleep=lambda seconds: pytest.fail("a concurrent build was retried in place")), connection.schema_editor(atomic=False) as editor:
+        editor.execute('CREATE INDEX CONCURRENTLY IF NOT EXISTS "dm_deadlock_child_id" ON "dm_deadlock_child" ("id")')
+
+    assert is_lock_conflict(caught.value)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -791,3 +835,121 @@ def test_a_deadlocked_backfill_batch_is_retried_in_place(settings: Settings, scr
 
     assert updated == 5
     assert len(calls) >= 2
+
+
+# --- CodeRabbit review fixes ------------------------------------------------------------------------------------------
+
+
+def widget_state(**fields: models.Field) -> ModelState:
+    return ModelState(TEST_APP, "Widget", [("id", models.BigAutoField(primary_key=True)), *fields.items()], options={})
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        pytest.param(f"{TEST_APP}.Owner", (TEST_APP, "owner"), id="qualified"),
+        pytest.param("Owner", (TEST_APP, "owner"), id="unqualified"),
+        pytest.param("self", (TEST_APP, "widget"), id="self"),
+    ],
+)
+def test_a_hand_written_foreign_key_target_resolves_like_django(target: str, expected: tuple[str, str]) -> None:
+    drop = ForeignKeyDrop.of(DeferredRemoveField("widget", "owner"), widget_state(owner=models.ForeignKey(target, models.CASCADE)), can_deadlock=True)
+
+    assert drop.related == {expected}
+    assert drop.is_needed_by(migrations.DeleteModel(expected[1].capitalize()), TEST_APP)
+
+
+# Dropping the unique constraint a to_field relies on fails while the foreign key still exists, so that change has to wait for the drop.
+def test_a_change_to_the_to_field_target_needs_the_drop() -> None:
+    drop = ForeignKeyDrop.of(DeferredRemoveField("widget", "owner"), widget_state(owner=models.ForeignKey(f"{TEST_APP}.Owner", models.CASCADE, to_field="code")), can_deadlock=True)
+
+    assert drop.is_needed_by(migrations.AlterField("owner", "code", models.CharField(max_length=10)), TEST_APP)
+    assert not drop.is_needed_by(migrations.AlterField("owner", "name", models.CharField(max_length=80)), TEST_APP)
+
+
+def test_a_model_without_a_table_drops_no_foreign_keys() -> None:
+    fields = [("id", models.BigAutoField(primary_key=True)), ("a", models.ForeignKey("shop.Account", models.CASCADE)), ("b", models.ForeignKey("shop.User", models.CASCADE))]
+
+    assert foreign_keys_dropped(DeferredDeleteModel("Legacy"), ModelState("shop", "Legacy", fields, options={"managed": False})) == 0
+    assert foreign_keys_dropped(DeferredDeleteModel("Legacy"), ModelState("shop", "Legacy", fields, options={})) == 2
+
+
+def test_e107_an_alter_constraint_is_not_ddl() -> None:
+    other = migrations.AlterConstraint("report", "report_title_uniq", models.UniqueConstraint(fields=["title"], name="report_title_uniq", violation_error_message="Pick another title."))
+
+    assert e107_messages([DeferredRemoveField("report", "account"), other]) == []
+
+
+@pytest.mark.django_db
+def test_constraint_exists_finds_a_constraint_on_a_schema_qualified_table() -> None:
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE SCHEMA dm_billing")
+        cursor.execute("CREATE TABLE dm_billing.orders (id integer, code text CONSTRAINT orders_code_uniq UNIQUE)")
+        cursor.execute("CREATE UNIQUE INDEX orders_code_partial ON dm_billing.orders (code) WHERE id > 0")
+
+    with connection.schema_editor() as editor:
+        assert constraint_exists(editor, '"dm_billing"."orders"', "orders_code_uniq")
+        assert constraint_exists(editor, '"dm_billing"."orders"', "orders_code_partial")
+        assert not constraint_exists(editor, '"dm_billing"."orders"', "orders_missing")
+        assert not constraint_exists(editor, "orders", "orders_code_uniq")
+        assert not constraint_exists(editor, "dm_no_such_table", "orders_code_uniq")
+
+
+ATOMIC_SOURCE = """from django.db import migrations
+
+
+class Migration(migrations.Migration):
+{atomic}    dependencies = [
+        ("reporting", "0048_previous"),
+    ]
+
+    operations = [
+        migrations.RemoveField(
+            model_name="report",
+            name="brewery",
+        ),
+    ]
+"""
+
+
+@pytest.mark.parametrize(
+    ("atomic", "expected"),
+    [
+        pytest.param("    atomic = True  # keep this comment\n\n", "    atomic = False  # keep this comment\n", id="a trailing comment"),
+        pytest.param("    atomic=True\n\n", "    atomic = False\n", id="no spaces"),
+        pytest.param("    atomic = False\n\n", "    atomic = False\n", id="already non-atomic"),
+    ],
+)
+def test_rewrite_turns_off_atomic_however_it_is_written(atomic: str, expected: str) -> None:
+    result = rewrite_migration_source(ATOMIC_SOURCE.format(atomic=atomic), remove_field_count=1, delete_model_count=0, make_non_atomic=True)
+
+    assert result.problems == []
+    assert expected in result.source
+    assert result.source.count("atomic") == 1
+
+
+@pytest.mark.parametrize(
+    "atomic",
+    [
+        pytest.param("    atomic = True\n    atomic = True\n\n", id="assigned twice"),
+        pytest.param("    atomic = settings.MIGRATIONS_ATOMIC\n\n", id="not a literal"),
+    ],
+)
+def test_rewrite_refuses_an_atomic_setting_it_cannot_change(atomic: str) -> None:
+    source = ATOMIC_SOURCE.format(atomic=atomic)
+
+    result = rewrite_migration_source(source, remove_field_count=1, delete_model_count=0, make_non_atomic=True)
+
+    assert result.source == source
+    assert not result.changed
+    assert "set atomic = False by hand" in result.problems[0]
+
+
+def test_rewrite_ignores_an_atomic_keyword_inside_an_operation() -> None:
+    source = ATOMIC_SOURCE.format(atomic="").replace("    operations = [\n", "    operations = [\n        migrations.RunPython(\n            migrations.RunPython.noop,\n            atomic=True,\n        ),\n")
+
+    result = rewrite_migration_source(source, remove_field_count=1, delete_model_count=0, make_non_atomic=True)
+
+    assert result.problems == []
+    assert "    atomic = False\n\n    dependencies = [" in result.source
+    assert "            atomic=True,\n" in result.source

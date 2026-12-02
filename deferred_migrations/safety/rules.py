@@ -12,6 +12,7 @@ from django.db.migrations.migration import Migration
 from django.db.migrations.operations import AddConstraint
 from django.db.migrations.operations import AddField
 from django.db.migrations.operations import AddIndex
+from django.db.migrations.operations import AlterConstraint
 from django.db.migrations.operations import AlterField
 from django.db.migrations.operations import AlterIndexTogether
 from django.db.migrations.operations import AlterModelManagers
@@ -83,7 +84,8 @@ RERUN_SAFE_OPERATIONS = (
 
 
 # Operations that change no schema, so they take no lock that could be held while a foreign key is dropped.
-STATE_ONLY_OPERATIONS = (AlterModelOptions, AlterModelManagers)
+# AlterConstraint only changes what Django validates in Python (such as violation_error_message); its database methods do nothing.
+STATE_ONLY_OPERATIONS = (AlterModelOptions, AlterModelManagers, AlterConstraint)
 
 
 def foreign_keys_on(field: Field) -> int:
@@ -96,7 +98,8 @@ def foreign_keys_on(field: Field) -> int:
 
 # The foreign key constraints a removal drops (a deferred one pre-deploy). Each drop takes an ACCESS EXCLUSIVE lock on the referenced table too, because the constraint's triggers live there.
 def foreign_keys_dropped(operation: Operation, model_state: ModelState | None) -> int:
-    if model_state is None:
+    # A proxy, unmanaged or swapped-out model has no table, so the deferred operations issue no SQL for it.
+    if model_state is None or not has_own_table(model_state):
         return 0
 
     if isinstance(operation, RemoveField):

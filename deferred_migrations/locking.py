@@ -121,7 +121,8 @@ def ddl_lock_timeout(connection: BaseDatabaseWrapper, sleep: Callable[[float], N
                 original_execute(self, sql, params)
                 return None
             except DatabaseError as error:
-                if not is_lock_conflict(error):
+                # A concurrent build that deadlocks leaves an INVALID index, which re-running the statement alone would skip (IF NOT EXISTS). It goes up to migrate_pre_deploy instead, whose re-run repeats the operation's own clean-up. Concurrent statements wait without a lock timeout, so a deadlock is their only lock conflict.
+                if not is_lock_conflict(error) or is_concurrent_statement(sql):
                     raise
 
                 if attempt == attempts:

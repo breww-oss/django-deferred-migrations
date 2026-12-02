@@ -32,6 +32,7 @@ from django.db.migrations.operations.base import Operation
 from django.db.migrations.operations.models import IndexOperation
 from django.db.migrations.state import ModelState
 from django.db.migrations.state import ProjectState
+from django.db.migrations.utils import resolve_relation
 from django.db.models import Field
 
 from deferred_migrations.checks import PACKAGE
@@ -218,12 +219,20 @@ def removed_model_state(state: ProjectState, app_label: str, operation: Deferred
     return state.models.get((app_label, name))
 
 
-def related_model_keys(field: Field) -> set[tuple[str, str]]:
-    if field.remote_field is None or not isinstance(field.remote_field.model, str) or "." not in field.remote_field.model:
+# A hand-written migration can name the target without its app ("Owner") or as "self", which Django resolves against the owning model.
+def related_model_keys(model_state: ModelState, relation: Field) -> set[tuple[str, str]]:
+    if relation.remote_field is None or not isinstance(relation.remote_field.model, str):
         return set()
 
-    app_label, model_name = field.remote_field.model.split(".", 1)
-    return {(app_label, model_name.lower())}
+    return {resolve_relation(relation.remote_field.model, model_state.app_label, model_state.name_lower)}
+
+
+# The non-primary-key target fields (to_field) the removed foreign keys point at: changing one, say dropping its unique constraint, fails while a constraint still depends on it.
+def related_field_keys(model_state: ModelState, relation: Field) -> set[tuple[str, str, str]]:
+    if relation.many_to_many or (target_field := getattr(relation.remote_field, "field_name", None)) is None:
+        return set()
+
+    return {(*model_key, target_field) for model_key in related_model_keys(model_state, relation)}
 
 
 @dataclass
@@ -232,6 +241,8 @@ class ForeignKeyDrop:
     # Every model the removal's foreign keys point at.
     related: set[tuple[str, str]]
     can_deadlock: bool
+    # Every to_field target of the removal's foreign keys, as (app_label, model_name, field_name).
+    related_fields: set[tuple[str, str, str]] = field(default_factory=set)
 
     @classmethod
     def of(cls, operation: DeferredRemoveField | DeferredDeleteModel, model_state: ModelState, can_deadlock: bool) -> "ForeignKeyDrop":
@@ -240,7 +251,9 @@ class ForeignKeyDrop:
         else:
             fields = list(model_state.fields.values())
 
-        return cls(operation, set().union(*(related_model_keys(removed) for removed in fields)), can_deadlock)
+        related = set().union(*(related_model_keys(model_state, removed) for removed in fields))
+        related_fields = set().union(*(related_field_keys(model_state, removed) for removed in fields))
+        return cls(operation, related, can_deadlock, related_fields)
 
     @property
     def model_name_lower(self) -> str:
@@ -269,6 +282,9 @@ class ForeignKeyDrop:
             return operation.name_lower == self.model_name_lower and self.removes({name for group in operation.option_value or () for name in group})
 
         if isinstance(operation, DeleteModel) and (app_label, operation.name_lower) in self.related:
+            return True
+
+        if any(operation.references_field(model_name, field_name, model_app) for model_app, model_name, field_name in self.related_fields if model_app == app_label):
             return True
 
         if isinstance(self.operation, DeferredRemoveField):
