@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import field
 
 from django.apps import apps
 from django.db import DEFAULT_DB_ALIAS
@@ -30,12 +31,22 @@ from deferred_migrations.safety.names import physical_names
 RENAME_CAPABLE = (RenameField, RenameModel, AlterField, AlterModelTable)
 
 
+# One operation of a checked migration, with the model states it touches as they were just before it ran (for a SeparateDatabaseAndState, those of its database operations).
+@dataclass
+class MigrationStep:
+    index: int
+    operation: Operation
+    models_before: dict[ModelKey, ModelState]
+
+
 @dataclass
 class MigrationContext:
     key: tuple[str, str]
     migration: Migration
     graph: MigrationGraph
     models_at_start: set[ModelKey]
+    # Filled in as the migration is walked, for the rules that run at its end.
+    steps: list[MigrationStep] = field(default_factory=list)
 
 
 @dataclass
@@ -110,6 +121,7 @@ def apply_suppressions(migration: Migration, findings: list[Finding]) -> list[Fi
 def check_graph(graph: MigrationGraph, checked: Callable[[tuple[str, str]], bool], connection: BaseDatabaseWrapper, baseline_findings: list[Finding] | None = None, track_renamed_in_batch: bool = False) -> list[Finding]:
     from deferred_migrations.operations import DeferredRenameModel
     from deferred_migrations.safety.pairing import PairingTracker
+    from deferred_migrations.safety.rules import MIGRATION_END_RULES
     from deferred_migrations.safety.rules import MIGRATION_RULES
     from deferred_migrations.safety.rules import OPERATION_RULES
 
@@ -155,11 +167,17 @@ def check_graph(graph: MigrationGraph, checked: Callable[[tuple[str, str]], bool
             for rule in OPERATION_RULES:
                 migration_findings.extend(rule(context))
 
+            migration_context.steps.append(MigrationStep(index, operation, {**before_models, **{model_key: model_state for nested_models in nested_before for model_key, model_state in nested_models.items()}}))
+
             for nested_index, nested_operation in enumerate(nested):
                 nested_context = OperationContext(migration_context, index, nested_operation, nested_before[nested_index], state, connection, None, None, is_checked, (*nested[nested_index + 1 :], *following), nested=True, renamed_in_batch=frozenset(renamed_in_batch))
 
                 for rule in OPERATION_RULES:
                     migration_findings.extend(rule(nested_context))
+
+        if is_checked:
+            for rule in MIGRATION_END_RULES:
+                migration_findings.extend(rule(migration_context))
 
         findings.extend(apply_suppressions(migration, migration_findings))
 

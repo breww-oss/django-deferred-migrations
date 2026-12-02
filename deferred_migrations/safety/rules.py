@@ -1,6 +1,6 @@
 import re
 from collections.abc import Callable
-from collections.abc import Iterable
+from collections.abc import Mapping
 from dataclasses import replace
 
 from django.contrib.postgres.operations import AddConstraintNotValid
@@ -49,6 +49,7 @@ from deferred_migrations.operations import RemoveConstraintIfExists
 from deferred_migrations.operations import SetNotNull
 from deferred_migrations.safety.findings import RULE_IDS
 from deferred_migrations.safety.findings import Finding
+from deferred_migrations.safety.names import ModelKey
 from deferred_migrations.safety.names import PhysicalNameKey
 from deferred_migrations.safety.names import column_name
 from deferred_migrations.safety.names import has_own_table
@@ -108,22 +109,54 @@ def foreign_keys_dropped(operation: Operation, model_state: ModelState | None) -
     return 0
 
 
-def changes_schema(operation: Operation) -> bool:
-    if isinstance(operation, SeparateDatabaseAndState):
-        return any(changes_schema(nested) for nested in operation.database_operations)
+# Django's own test (BaseDatabaseSchemaEditor._field_should_be_altered) minus what needs a rendered model. db_column is kept: it renames the column. Anything this cannot tell apart counts as a change.
+def field_changes_database(old: Field, new: Field) -> bool:
+    _, old_path, old_args, old_kwargs = old.deconstruct()
+    _, new_path, new_args, new_kwargs = new.deconstruct()
 
-    return not isinstance(operation, STATE_ONLY_OPERATIONS)
+    for kwargs, field in ((old_kwargs, old), (new_kwargs, new)):
+        for attr in set(field.non_db_attrs) - {"db_column"}:
+            kwargs.pop(attr, None)
+
+    return (old_path, old_args, old_kwargs) != (new_path, new_args, new_kwargs)
+
+
+def has_no_table(options: dict[str, object]) -> bool:
+    return bool(options.get("proxy")) or options.get("managed", True) is False
+
+
+# Whether an operation issues SQL that takes a lock, judged against the model states as they are just before it runs.
+def changes_schema(operation: Operation, app_label: str, models_before: Mapping[ModelKey, ModelState]) -> bool:
+    if isinstance(operation, SeparateDatabaseAndState):
+        return any(changes_schema(nested, app_label, models_before) for nested in operation.database_operations)
+
+    if isinstance(operation, STATE_ONLY_OPERATIONS):
+        return False
+
+    if isinstance(operation, AlterField) and not isinstance(operation, SetNotNull):
+        before = models_before.get((app_label, operation.model_name_lower))
+        old = None if before is None else before.fields.get(operation.name)
+        return old is None or field_changes_database(old, operation.field)
+
+    if isinstance(operation, CreateModel):
+        return not has_no_table(operation.options)
+
+    if isinstance(operation, DeleteModel):
+        before = models_before.get((app_label, operation.name_lower))
+        return before is None or not has_no_table(before.options)
+
+    return True
 
 
 # Why a deferred removal in an atomic migration can deadlock, or None when its foreign key drop is the only lock-taking work in the transaction.
 # DDL before the drop matters as much as DDL after it: either way the transaction holds one table's lock while it waits for another's.
-def foreign_key_drop_problem(operation: Operation, model_state: ModelState | None, others: Iterable[Operation]) -> str | None:
+def foreign_key_drop_problem(operation: Operation, model_state: ModelState | None, other_ddl: bool) -> str | None:
     dropped = foreign_keys_dropped(operation, model_state)
 
     if dropped > 1:
         return f"drops {dropped} foreign key constraints in one transaction"
 
-    if dropped == 1 and any(changes_schema(other) for other in others):
+    if dropped == 1 and other_ddl:
         return "drops a foreign key constraint in the same transaction as other DDL"
 
     return None
@@ -542,36 +575,34 @@ def concurrent_in_transaction_rule(context: OperationContext) -> list[Finding]:
     return []
 
 
-def deferred_removal_model(context: OperationContext) -> ModelState | None:
-    operation = context.operation
-
-    if isinstance(operation, DeferredRemoveField):
-        return context.before_models.get(model_key(context))
-
-    if isinstance(operation, DeferredDeleteModel):
-        return context.before_models.get((context.app_label, operation.name_lower))
-
-    return None
-
-
-# Inside one transaction every lock is held until COMMIT, so a foreign key drop's lock on the referenced table is still held while later DDL queues for its own locks. Requests that take the same tables in the other order deadlock with it, and a deadlock inside a transaction is never retried.
-def foreign_key_drop_rule(context: OperationContext) -> list[Finding]:
-    operation = context.operation
-
-    if not context.migration.migration.atomic or context.nested or not isinstance(operation, (DeferredRemoveField, DeferredDeleteModel)):
+# Inside one transaction every lock is held until COMMIT, so a foreign key drop's lock on the referenced table is still held while other DDL waits for its own locks, or is taken while earlier DDL's locks are held. Requests that take the same tables in the other order deadlock with it.
+# Run once the whole migration has been walked, since DDL after the drop counts as well as DDL before it.
+def foreign_key_drop_rule(context: MigrationContext) -> list[Finding]:
+    if not context.migration.atomic:
         return []
 
-    others = [other for index, other in enumerate(context.migration.migration.operations) if index != context.index]
+    app_label = context.key[0]
+    ddl = {step.index for step in context.steps if changes_schema(step.operation, app_label, step.models_before)}
+    findings: list[Finding] = []
 
-    if (problem := foreign_key_drop_problem(operation, deferred_removal_model(context), others)) is None:
-        return []
+    for step in context.steps:
+        operation = step.operation
 
-    return [
-        context.finding(
-            "E107",
-            f"{operation.describe()} {problem}. Each foreign key drop also locks the referenced table, and a transaction holds every lock until it commits, so requests that lock the same tables in another order deadlock with it; retrying the whole migration usually meets the same requests again. Set atomic = False on the migration (makemigrations does this automatically), using RemoveConstraintIfExists for any RemoveConstraint, or move the other operations to a separate migration.",
+        if not isinstance(operation, (DeferredRemoveField, DeferredDeleteModel)):
+            continue
+
+        model_name = operation.model_name_lower if isinstance(operation, DeferredRemoveField) else operation.name_lower
+
+        if (problem := foreign_key_drop_problem(operation, step.models_before.get((app_label, model_name)), bool(ddl - {step.index}))) is None:
+            continue
+
+        message = (
+            f"{operation.describe()} {problem}. Each foreign key drop also locks the referenced table, and a transaction holds every lock until it commits, so requests that lock the same tables in another order deadlock with it; retrying the whole migration usually meets the same requests again."
+            " Set atomic = False on the migration (makemigrations does this automatically), using RemoveConstraintIfExists for any RemoveConstraint, or move the other operations to a separate migration."
         )
-    ]
+        findings.append(Finding("E107", context.key[0], context.key[1], step.index, message))
+
+    return findings
 
 
 # A non-atomic migration interrupted part-way is re-run from its first operation, so each operation must tolerate its own work already being done.
@@ -637,6 +668,7 @@ OPERATION_RULES: list[Callable[[OperationContext], list[Finding]]] = [
     table_rewrite_rule,
     rename_written_as_removal_rule,
     concurrent_in_transaction_rule,
-    foreign_key_drop_rule,
 ]
 MIGRATION_RULES: list[Callable[[MigrationContext], list[Finding]]] = [queue_dependency_rule, suppression_rule, rerun_safety_rule]
+# Rules that need every operation's step, so they run after the migration has been walked.
+MIGRATION_END_RULES: list[Callable[[MigrationContext], list[Finding]]] = [foreign_key_drop_rule]

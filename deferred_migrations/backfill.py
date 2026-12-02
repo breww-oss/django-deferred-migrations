@@ -12,7 +12,7 @@ from django.db import transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
 
 from deferred_migrations.locking import LockRetriesExhausted
-from deferred_migrations.locking import is_lock_timeout
+from deferred_migrations.locking import is_lock_conflict
 from deferred_migrations.locking import lock_retries_setting
 from deferred_migrations.locking import lock_timeout_setting
 from deferred_migrations.locking import retry_delay_seconds
@@ -152,7 +152,8 @@ def run_batched_update(connection: BaseDatabaseWrapper, table: str, pk_column: s
             try:
                 written = run_update(connection, sql, params)
             except OperationalError as error:
-                if not is_lock_timeout(error):
+                # A deadlocked batch is rolled back to its own savepoint or transaction, so it is retried like one that timed out.
+                if not is_lock_conflict(error):
                     raise
 
                 # The budget counts every timeout for this starting key, halving attempts included, so a stuck row always ends in LockRetriesExhausted.

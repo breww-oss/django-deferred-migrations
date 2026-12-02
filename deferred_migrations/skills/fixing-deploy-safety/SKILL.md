@@ -205,7 +205,7 @@ operations = [
 ]
 ```
 
-`atomic = False` is only allowed when every operation passes E106. When the migration also holds something that cannot be re-run (an `AddField`, `CreateModel`, `RunPython` that is not idempotent), split it: put the removals that drop foreign keys, and anything after them that needs them (an operation on the removed field, a `DeferredDeleteModel` of a model they point at), in their own `atomic = False` migration, and leave the rest atomic. Never suppress E107 to get a deploy through, and do not lower `lock_timeout` below `deadlock_timeout` instead.
+`atomic = False` is only allowed when every operation passes E106. When the migration also holds something that cannot be re-run (an `AddField`, `CreateModel`, `RunPython` that is not idempotent), split it: put the removals that drop foreign keys, and anything after them that needs them (an operation on the removed field or model, a `DeferredDeleteModel` of a model they point at), in their own `atomic = False` migration, and leave the rest atomic. Changes to other fields, or to the model the foreign key points at, can stay. Operations that run no SQL (an `AlterField` of only `help_text`, `choices` and the like, proxy or unmanaged models, `AlterModelOptions`) do not count as DDL for E107. Never suppress E107 to get a deploy through, and do not lower `lock_timeout` below `deadlock_timeout` instead.
 
 ## Never
 

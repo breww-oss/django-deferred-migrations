@@ -1,3 +1,4 @@
+import pathlib
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ from django.db.migrations.writer import MigrationWriter
 from psycopg import errors as psycopg_errors
 from pytest_django import Settings
 
+from deferred_migrations import backfill
 from deferred_migrations.autofix import AutoFixer
 from deferred_migrations.locking import LockRetriesExhausted
 from deferred_migrations.locking import ddl_lock_timeout
@@ -124,10 +126,26 @@ def test_e107_a_model_deletion_drops_every_foreign_key_it_has() -> None:
         pytest.param([DeferredRemoveField("report", "account"), migrations.AlterModelOptions("report", {"ordering": ["id"]})], id="only state changes follow"),
         pytest.param([DeferredRemoveField("report", "loose"), DeferredRemoveField("report", "title")], id="no constraint on the foreign key"),
         pytest.param([DeferredRemoveField("report", "title"), migrations.AddField("report", "note", models.TextField(null=True))], id="not a foreign key"),
+        # Operations Django runs no SQL for take no lock, so they cannot deadlock with the drop.
+        pytest.param([DeferredRemoveField("report", "account"), migrations.AlterField("report", "title", models.CharField(max_length=10, help_text="Shown on the report", verbose_name="heading", choices=[("a", "A")]))], id="an alter field that changes no column"),
+        pytest.param([migrations.CreateModel("VipUser", [], options={"proxy": True}, bases=("shop.user",)), DeferredRemoveField("report", "account")], id="a proxy model"),
+        pytest.param([DeferredRemoveField("report", "account"), migrations.CreateModel("Legacy", [("id", models.BigAutoField(primary_key=True))], options={"managed": False})], id="an unmanaged model"),
     ],
 )
 def test_e107_is_not_reported_when_the_drop_is_the_only_ddl(operations: list) -> None:
     assert e107_messages(operations) == []
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param(migrations.AlterField("report", "title", models.CharField(max_length=20)), id="a longer column"),
+        pytest.param(migrations.AlterField("report", "title", models.CharField(max_length=10, db_column="heading")), id="a renamed column"),
+        pytest.param(migrations.AlterField("report", "title", models.CharField(max_length=10, null=True)), id="a nullable column"),
+    ],
+)
+def test_e107_an_alter_field_that_changes_the_column_is_ddl(other: Operation) -> None:
+    assert len(e107_messages([DeferredRemoveField("report", "account"), other])) == 1
 
 
 def test_e107_is_not_reported_outside_a_transaction() -> None:
@@ -430,7 +448,7 @@ def test_hand_written_code_after_the_drop_leaves_it_for_a_person(generated_app: 
     report = AutoFixer(changes, connection).run()
 
     assert changes[TEST_APP][0].atomic is True
-    assert any("left in an atomic migration" in note and "hand-written" in note for note in report.notes)
+    assert any("left in an atomic migration" in note and "RunSQL, RunPython or SeparateDatabaseAndState follows it" in note for note in report.notes)
     assert "E107" in {finding.rule_id for finding in report.findings}
 
 
@@ -564,3 +582,212 @@ def test_the_post_deploy_runner_retries_a_deadlocked_drop(settings: Settings, mo
     assert execute_row(connection, row, delays.append) is None
     assert len(delays) == 1
     assert "parent_id" not in column_names("dm_deadlock_child")
+
+
+# --- Review fixes: what moves with a foreign key drop -----------------------------------------------------------------
+
+
+def hand_migration(generated_app: GeneratedMigrations, operations: list[Operation]) -> dict[str, list[migrations.Migration]]:
+    return {TEST_APP: [make_generated_migration(operations, generated_app)]}
+
+
+def described(changes: dict[str, list[migrations.Migration]]) -> list[tuple[bool, list[str]]]:
+    return [(migration.atomic, [type(operation).__name__ for operation in migration.operations]) for migration in changes[TEST_APP]]
+
+
+# A state-only SeparateDatabaseAndState after the drop used to move with it and leave behind an operation that needed its state change, crashing the run with a KeyError.
+@pytest.mark.django_db
+def test_a_separate_database_and_state_after_the_drop_leaves_it_for_a_person(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    changes = hand_migration(
+        generated_app,
+        [
+            DeferredRemoveField("widget", "owner"),
+            migrations.SeparateDatabaseAndState(state_operations=[migrations.RenameModel("Buyer", "Purchaser")]),
+            migrations.AddField("purchaser", "extra", models.TextField(null=True)),
+        ],
+    )
+
+    report = AutoFixer(changes, connection).run()
+
+    assert described(changes) == [(True, ["DeferredRemoveField", "SeparateDatabaseAndState", "AddField"])]
+    assert any("SeparateDatabaseAndState follows it" in note for note in report.notes)
+    assert "E107" in {finding.rule_id for finding in report.findings}
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param(migrations.AlterField("owner", "name", models.CharField(max_length=80)), id="a change to the referenced model"),
+        pytest.param(migrations.CreateModel("Gadget", [("id", models.BigAutoField(primary_key=True)), ("owner", models.ForeignKey(f"{TEST_APP}.Owner", models.CASCADE))]), id="a new model with a foreign key to the same model"),
+        pytest.param(migrations.AlterField("widget", "name", models.CharField(max_length=80)), id="a change to another field of the same model"),
+    ],
+)
+@pytest.mark.django_db
+def test_operations_that_do_not_need_the_drop_stay_behind_when_it_moves(generated_app: GeneratedMigrations, other: Operation) -> None:
+    set_up_owned_widget(generated_app)
+    changes = hand_migration(generated_app, [DeferredRemoveField("widget", "owner"), other])
+
+    report = AutoFixer(changes, connection).run()
+
+    assert described(changes) == [(True, [type(other).__name__]), (False, ["DeferredRemoveField"])]
+    assert report.findings == []
+
+
+@pytest.mark.django_db
+def test_a_self_referencing_foreign_key_drop_moves_without_the_rest_of_its_model(generated_app: GeneratedMigrations) -> None:
+    define_test_model("Widget", widget_fields(parent=models.ForeignKey(f"{TEST_APP}.Widget", models.CASCADE, null=True)))
+    run_makemigrations(interactive=False)
+    forget_test_models()
+    changes = hand_migration(generated_app, [DeferredRemoveField("widget", "parent"), migrations.AlterField("widget", "name", models.CharField(max_length=80))])
+
+    report = AutoFixer(changes, connection).run()
+
+    assert described(changes) == [(True, ["AlterField"]), (False, ["DeferredRemoveField"])]
+    assert report.findings == []
+
+
+# An operation on the removed field itself must still follow the removal, so it moves too, and must be re-runnable to do so.
+@pytest.mark.django_db
+def test_an_operation_on_the_removed_field_must_move_with_it(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    changes = hand_migration(generated_app, [DeferredRemoveField("widget", "owner"), migrations.AddField("widget", "owner", models.IntegerField(null=True)), migrations.AddField("widget", "extra", models.TextField(null=True))])
+
+    report = AutoFixer(changes, connection).run()
+
+    assert described(changes)[0][0] is True
+    assert any("Add field owner to widget follows it, depends on it and cannot be re-run safely" in note for note in report.notes)
+
+
+# Not worth a split: the only other operation runs no SQL, so the drop cannot deadlock. The AlterField cannot be re-run, so the migration stays atomic.
+@pytest.mark.django_db
+def test_a_drop_beside_only_non_ddl_operations_stays_where_it_is(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    changes = hand_migration(generated_app, [DeferredRemoveField("widget", "owner"), migrations.AlterField("widget", "name", models.CharField(max_length=50, help_text="Shown to customers"))])
+
+    report = AutoFixer(changes, connection).run()
+
+    assert described(changes) == [(True, ["DeferredRemoveField", "AlterField"])]
+    assert report.findings == []
+    assert report.notes == []
+
+
+# --- Review fixes: fix_deploy_safety end to end -----------------------------------------------------------------------
+
+HAND_WRITTEN_HEADER = """from django.db import migrations
+from django.db import models
+
+
+class Migration(migrations.Migration):
+    dependencies = [
+        ("{app}", "{previous}"),
+    ]
+
+    operations = [
+{operations}
+    ]
+"""
+
+
+def write_hand_migration(generated_app: GeneratedMigrations, name: str, operations: str) -> pathlib.Path:
+    path = generated_app.directory / f"{name}.py"
+    path.write_text(HAND_WRITTEN_HEADER.format(app=TEST_APP, previous=generated_app.names()[-1], operations=operations))
+    (generated_app.directory / "max_migration.txt").write_text(f"{name}\n")
+    return path
+
+
+# The regression the review found: a RemoveConstraint in a migration that stays atomic made every other fix in it refuse.
+@pytest.mark.django_db
+def test_fix_deploy_safety_still_fixes_an_atomic_migration_with_a_constraint_removal(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    path = write_hand_migration(
+        generated_app,
+        "0099_hand_written",
+        """        migrations.RemoveConstraint(model_name="widget", name="widget_name_uniq"),
+        migrations.AddField(model_name="widget", name="extra", field=models.TextField(null=True)),
+        migrations.RemoveField(model_name="widget", name="note"),""",
+    )
+    stdout = StringIO()
+
+    call_command("fix_deploy_safety", TEST_APP, stdout=stdout)
+
+    source = path.read_text()
+    assert f"Fixed {TEST_APP}.0099_hand_written" in stdout.getvalue()
+    assert "DeferredRemoveField(" in source
+    assert "migrations.RemoveConstraint(" in source
+    assert "atomic = False" not in source
+
+
+@pytest.mark.django_db
+def test_fix_deploy_safety_moves_a_reporting_0049_shaped_migration_out_of_its_transaction(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    path = write_hand_migration(
+        generated_app,
+        "0099_hand_written",
+        """        migrations.RemoveConstraint(model_name="widget", name="widget_name_uniq"),
+        migrations.RemoveField(model_name="widget", name="owner"),
+        migrations.RemoveField(model_name="widget", name="buyer"),""",
+    )
+    stdout = StringIO()
+
+    call_command("fix_deploy_safety", TEST_APP, stdout=stdout)
+
+    source = path.read_text()
+    assert f"Fixed {TEST_APP}.0099_hand_written" in stdout.getvalue()
+    assert "    atomic = False\n" in source
+    assert "RemoveConstraintIfExists(" in source
+    assert "migrations.RemoveConstraint(" not in source
+    assert source.count("DeferredRemoveField(") == 2
+
+
+# E107 on an already-deferred migration that also holds something that cannot be re-run needs a person to split it.
+@pytest.mark.django_db
+def test_fix_deploy_safety_leaves_an_e107_it_cannot_fix_for_a_person(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    path = write_hand_migration(
+        generated_app,
+        "0099_hand_written",
+        """        DeferredRemoveField(model_name="widget", name="owner"),
+        DeferredRemoveField(model_name="widget", name="buyer"),
+        migrations.AddField(model_name="widget", name="extra", field=models.TextField(null=True)),""",
+    )
+    path.write_text(path.read_text().replace("from django.db import models\n", "from django.db import models\n\nfrom deferred_migrations.operations import DeferredRemoveField\n").replace("    dependencies = [\n", '    dependencies = [\n        ("deferred_migrations", "0001_initial"),\n'))
+    before = path.read_text()
+    stdout = StringIO()
+
+    call_command("fix_deploy_safety", TEST_APP, stdout=stdout)
+
+    assert path.read_text() == before
+    assert "Needs a decision" in stdout.getvalue()
+    assert "E107" in stdout.getvalue()
+
+
+# --- Review fixes: backfill deadlocks ---------------------------------------------------------------------------------
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_deadlocked_backfill_batch_is_retried_in_place(settings: Settings, scratch_tables: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    scratch_tables.append("dm_deadlock_backfill")
+    settings.DEFERRED_MIGRATIONS_LOCK_RETRIES = 3
+
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE dm_deadlock_backfill (id integer PRIMARY KEY, value integer)")
+        cursor.execute("INSERT INTO dm_deadlock_backfill SELECT n, NULL FROM generate_series(1, 5) n")
+
+    original = backfill.run_update
+    calls: list[str] = []
+
+    def deadlocks_once(database: object, sql: str, params: list[object]) -> int:
+        calls.append(sql)
+
+        if len(calls) == 1:
+            raise deadlock_error()
+
+        return original(database, sql, params)
+
+    monkeypatch.setattr(backfill, "run_update", deadlocks_once)
+
+    updated = backfill.run_batched_update(connection, "dm_deadlock_backfill", "id", "value = id", "value IS NULL", "test", sleep=lambda seconds: None)
+
+    assert updated == 5
+    assert len(calls) >= 2

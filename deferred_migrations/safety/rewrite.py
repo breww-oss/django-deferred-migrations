@@ -33,11 +33,11 @@ def rewrite_migration_source(source: str, remove_field_count: int, delete_model_
     if (remove_field_count or delete_model_count) and "SeparateDatabaseAndState" in text:
         return RewriteResult(source, False, ["The migration uses SeparateDatabaseAndState, which the deferred operations cannot be nested in; rewrite this migration by hand."])
 
-    replacements = {
-        "migrations.RemoveField(": ("DeferredRemoveField(", remove_field_count),
-        "migrations.DeleteModel(": ("DeferredDeleteModel(", delete_model_count),
-        "migrations.RemoveConstraint(": ("RemoveConstraintIfExists(", remove_constraint_count),
-    }
+    replacements = {"migrations.RemoveField(": ("DeferredRemoveField(", remove_field_count), "migrations.DeleteModel(": ("DeferredDeleteModel(", delete_model_count)}
+
+    # A RemoveConstraint only needs rewriting when the migration leaves its transaction; an atomic one keeps it as written.
+    if make_non_atomic:
+        replacements["migrations.RemoveConstraint("] = ("RemoveConstraintIfExists(", remove_constraint_count)
     needed: set[str] = set()
 
     for old, (new, expected) in replacements.items():
