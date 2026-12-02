@@ -265,6 +265,15 @@ class ForeignKeyDrop:
     # Whether a later operation must still run after this removal if the removal moves: one that uses the removed field or model, or deletes a model the removed foreign keys point at.
     # Anything else on the same model, or on a model the keys point at, is valid on either side of the removal, so it stays where it is.
     def is_needed_by(self, operation: Operation, app_label: str) -> bool:
+        to_field_models = {(model_app, model_name) for model_app, model_name, _ in self.related_fields}
+
+        # A to_field target must stay unique while the foreign key exists, and its uniqueness can come from a named constraint or unique_together on the target model. Removing any of those waits for the drop; telling which constraint backs the field is not worth the risk.
+        if isinstance(operation, (RemoveConstraint, AlterConstraint)) and (app_label, operation.model_name_lower) in to_field_models:
+            return True
+
+        if isinstance(operation, AlterUniqueTogether) and (app_label, operation.name_lower) in to_field_models:
+            return True
+
         # Index and constraint operations claim to reference every model, so they are matched on their own model and fields instead.
         if isinstance(operation, IndexOperation):
             if operation.model_name_lower != self.model_name_lower:
@@ -713,6 +722,11 @@ class AutoFixer:
         moved = [rerun_safe_version(migration.operations[index]) for index in sorted(moving)]
 
         if follow_up is not None and position + 1 < len(migrations) and migrations[position + 1] is follow_up:
+            # The follow-up already holds operations an earlier pass moved, which ran after these in the original migration. Appending would run them first, so any of them that needs a removal makes the split unsafe.
+            if (blocker := next((later for later in follow_up.operations if any(drop.is_needed_by(later, app_label) for drop in drops.values()) or any(needs_moved_operation(later, migration.operations[index], app_label) for index in moving if index not in drops)), None)) is not None:
+                self.leave_foreign_key_drops(app_label, migration, described, f"{blocker.describe()} was already moved to {follow_up.name} and depends on it")
+                return
+
             follow_up.operations.extend(moved)
         elif position == len(migrations) - 1 and self.allow_new_migrations:
             follow_up = self.append_follow_up(app_label, moved, removal_follow_up_suffix(moved))

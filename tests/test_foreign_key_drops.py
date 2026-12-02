@@ -17,6 +17,7 @@ from django.db.migrations.operations.base import Operation
 from django.db.migrations.state import ModelState
 from django.db.migrations.state import ProjectState
 from django.db.migrations.writer import MigrationWriter
+from django.db.models.functions import Lower
 from psycopg import errors as psycopg_errors
 from pytest_django import Settings
 
@@ -32,6 +33,7 @@ from deferred_migrations.models import DeferredOperation
 from deferred_migrations.operations import DeferredDeleteModel
 from deferred_migrations.operations import DeferredRemoveField
 from deferred_migrations.operations import RemoveConstraintIfExists
+from deferred_migrations.operations import stored_as
 from deferred_migrations.runner import execute_row
 from deferred_migrations.safety.rewrite import rewrite_migration_source
 from deferred_migrations.safety.rules import foreign_keys_dropped
@@ -270,7 +272,7 @@ def deadlock_the_fk_drop(migration_pid: int, release_after_seconds: float) -> tu
     def request() -> None:
         try:
             with psycopg.connect(**connection.get_connection_params()) as other:
-                other.execute("SET deadlock_timeout = '10s'")
+                other.execute("SET deadlock_timeout = '30s'")
                 other.execute("LOCK TABLE dm_deadlock_parent IN ACCESS SHARE MODE")
                 ready.set()
 
@@ -298,7 +300,8 @@ def deadlock_the_fk_drop(migration_pid: int, release_after_seconds: float) -> tu
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.usefixtures("parent_and_child")
 def test_a_non_atomic_fk_drop_chosen_as_the_deadlock_victim_is_retried(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
-    settings.DEFERRED_MIGRATIONS_DDL_LOCK_TIMEOUT = "5s"
+    # The migration's deadlock check runs 3s after it starts waiting, which leaves the request thread a wide margin to ask for the child table first, and still comes well before its 10s lock timeout.
+    settings.DEFERRED_MIGRATIONS_DDL_LOCK_TIMEOUT = "10s"
     settings.DEFERRED_MIGRATIONS_LOCK_RETRIES = 3
     delays: list[float] = []
     attempts: list[type[BaseException] | None] = []
@@ -317,7 +320,7 @@ def test_a_non_atomic_fk_drop_chosen_as_the_deadlock_victim_is_retried(settings:
     monkeypatch.setattr(connection.SchemaEditorClass, "execute", recording)
 
     with connection.cursor() as cursor:
-        cursor.execute("SET deadlock_timeout = '1s'")
+        cursor.execute("SET deadlock_timeout = '3s'")
         cursor.execute("SELECT pg_backend_pid()")
         migration_pid = cursor.fetchone()[0]
 
@@ -985,3 +988,151 @@ def test_rewrite_refuses_a_directly_imported_remove_constraint_when_making_a_mig
 
     # An atomic migration leaves its RemoveConstraint alone, so the import does not matter there.
     assert rewrite_migration_source(source, remove_field_count=2, delete_model_count=0).problems == []
+
+
+# --- CodeRabbit review fixes, round 3 ---------------------------------------------------------------------------------
+
+
+# An E010 names a baseline migration that is not in the graph, so looking it up crashed the command before it reported anything.
+@pytest.mark.django_db
+def test_fix_deploy_safety_reports_an_e010_without_crashing(generated_app: GeneratedMigrations) -> None:
+    (generated_app.directory / "deferred_migrations_baseline.txt").write_text("0099_squashed_away\n")
+    stdout = StringIO()
+
+    call_command("fix_deploy_safety", TEST_APP, stdout=stdout)
+
+    assert "Needs a decision" in stdout.getvalue()
+    assert "E010" in stdout.getvalue()
+
+
+# A plain removal whose E001 is suppressed is not rewritten, so the migration must not leave its transaction around it.
+@pytest.mark.django_db
+def test_fix_deploy_safety_keeps_a_migration_atomic_while_a_plain_removal_stays_in_it(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    path = write_hand_migration(
+        generated_app,
+        "0099_hand_written",
+        """        DeferredRemoveField(model_name="widget", name="owner"),
+        DeferredRemoveField(model_name="widget", name="buyer"),
+        m.RemoveField(model_name="widget", name="note"),""",
+    )
+    source = path.read_text().replace("from django.db import models\n", "from django.db import models\nfrom django.db import migrations as m\n\nfrom deferred_migrations.operations import DeferredRemoveField\n")
+    source = source.replace("    dependencies = [\n", '    deploy_safety_allowed = {"E001": "note is unused."}\n\n    dependencies = [\n        ("deferred_migrations", "0001_initial"),\n')
+    path.write_text(source)
+    stdout = StringIO()
+
+    call_command("fix_deploy_safety", TEST_APP, stdout=stdout)
+
+    assert path.read_text() == source
+    assert "Needs a decision" in stdout.getvalue()
+    assert "E107" in stdout.getvalue()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param(migrations.RemoveConstraint("owner", "owner_code_uniq"), id="a constraint removal"),
+        pytest.param(migrations.AlterUniqueTogether("owner", set()), id="a unique_together change"),
+    ],
+)
+def test_removing_the_uniqueness_a_to_field_relies_on_needs_the_drop(operation: Operation) -> None:
+    to_field = ForeignKeyDrop.of(DeferredRemoveField("widget", "owner"), widget_state(owner=models.ForeignKey(f"{TEST_APP}.Owner", models.CASCADE, to_field="code")), can_deadlock=True)
+    to_primary_key = ForeignKeyDrop.of(DeferredRemoveField("widget", "owner"), widget_state(owner=models.ForeignKey(f"{TEST_APP}.Owner", models.CASCADE)), can_deadlock=True)
+
+    assert to_field.is_needed_by(operation, TEST_APP)
+    assert not to_primary_key.is_needed_by(operation, TEST_APP)
+
+
+# The concurrent-build pass moved the re-added owner field to the follow-up already; appending the drop after it would remove the new field instead of the old one.
+@pytest.mark.django_db
+def test_a_drop_is_not_appended_after_a_moved_operation_that_needs_it(generated_app: GeneratedMigrations) -> None:
+    set_up_owned_widget(generated_app)
+    changes = hand_migration(
+        generated_app,
+        [
+            DeferredRemoveField("widget", "owner"),
+            migrations.AddField("widget", "owner", models.IntegerField(null=True, db_index=True, db_column="owner_number")),
+            migrations.AddField("widget", "extra", models.TextField(null=True)),
+        ],
+    )
+
+    report = AutoFixer(changes, connection).run()
+
+    assert isinstance(changes[TEST_APP][0].operations[0], DeferredRemoveField)
+    assert any("was already moved to" in note for note in report.notes)
+
+
+@pytest.mark.parametrize(
+    ("constraint", "expected"),
+    [
+        pytest.param(models.UniqueConstraint(fields=["code"], name="u"), "constraint", id="a plain unique constraint"),
+        pytest.param(models.UniqueConstraint(fields=["code"], condition=models.Q(status="new"), name="u"), "unique_index", id="a conditional unique constraint"),
+        pytest.param(models.UniqueConstraint(Lower("code"), name="u"), "unique_index", id="an expression unique constraint"),
+        pytest.param(models.CheckConstraint(condition=models.Q(amount__gte=0), name="c"), "constraint", id="a check constraint"),
+    ],
+)
+def test_constraints_are_looked_up_where_django_keeps_them(constraint: models.BaseConstraint, expected: str) -> None:
+    assert stored_as(constraint) == expected
+
+
+# A plain unique constraint replaced by a same-named unique index (say, a conditional constraint), interrupted after the index was built: the index must not look like the table constraint on the re-run.
+@pytest.mark.django_db
+def test_an_index_sharing_a_unique_constraints_name_does_not_hide_its_removal(constrained_state: ProjectState) -> None:
+    operations = [RemoveConstraintIfExists("order", "order_reference_uniq")]
+    apply_operations("dm_shop", constrained_state, operations, atomic=False, name="0003")
+
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE UNIQUE INDEX order_reference_uniq ON dm_shop_order (reference) WHERE status = 'new'")
+
+    apply_operations("dm_shop", constrained_state, operations, atomic=False, name="0003")
+
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM pg_class WHERE relname = 'order_reference_uniq'")
+        assert cursor.fetchone()[0] == 1
+
+
+@pytest.mark.django_db
+def test_a_constraint_name_wrapped_in_double_quotes_is_found() -> None:
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE dm_quoted (amount integer CONSTRAINT amount_ok CHECK (amount >= 0))")
+
+    with connection.schema_editor() as editor:
+        assert constraint_exists(editor, "dm_quoted", '"amount_ok"', stored_as="constraint")
+        assert constraint_exists(editor, "dm_quoted", "amount_ok", stored_as="constraint")
+
+
+@pytest.mark.parametrize(
+    "noop",
+    [
+        pytest.param(migrations.RunSQL(migrations.RunSQL.noop, migrations.RunSQL.noop), id="RunSQL.noop"),
+        pytest.param(migrations.RunPython(migrations.RunPython.noop, migrations.RunPython.noop), id="RunPython.noop"),
+    ],
+)
+def test_e107_djangos_explicit_no_ops_are_not_ddl(noop: Operation) -> None:
+    assert e107_messages([DeferredRemoveField("report", "account"), noop]) == []
+    assert len(e107_messages([DeferredRemoveField("report", "account"), migrations.RunSQL("SELECT 1")])) == 1
+
+
+@pytest.mark.parametrize(
+    "imports",
+    [
+        pytest.param("from django.db.migrations import (\n    RemoveConstraint as DropConstraint,\n)\n", id="parenthesised"),
+        pytest.param("from django.db.migrations import *\n", id="star"),
+    ],
+)
+def test_rewrite_refuses_other_direct_remove_constraint_imports(imports: str) -> None:
+    source = HAND_WRITTEN.replace("from django.db import migrations\n", f"from django.db import migrations\n{imports}")
+
+    result = rewrite_migration_source(source, remove_field_count=2, delete_model_count=0, remove_constraint_count=1, make_non_atomic=True)
+
+    assert result.problems == ["RemoveConstraint is imported directly; rewrite this migration by hand."]
+
+
+def test_rewrite_ignores_atomic_in_a_docstring() -> None:
+    source = ATOMIC_SOURCE.format(atomic='    """\n    atomic = True\n    """\n\n')
+
+    result = rewrite_migration_source(source, remove_field_count=1, delete_model_count=0, make_non_atomic=True)
+
+    assert result.problems == []
+    assert '    """\n    atomic = True\n    """\n' in result.source
+    assert "    atomic = False\n\n    dependencies = [" in result.source

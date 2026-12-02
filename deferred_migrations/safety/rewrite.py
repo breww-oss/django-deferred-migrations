@@ -1,9 +1,11 @@
+import ast
 import re
 from dataclasses import dataclass
 from dataclasses import field
 
 DEPENDENCY_LINE = '("deferred_migrations", "0001_initial"),'
-DIRECT_CONSTRAINT_IMPORT = re.compile(r"^from django\.db\.migrations(?:\.operations)?(?:\.\w+)? import .*\bRemoveConstraint\b", re.MULTILINE)
+# Any import that brings RemoveConstraint in by name: on the import line, anywhere in a parenthesised list, or through a star import.
+DIRECT_CONSTRAINT_IMPORT = re.compile(r"^from django\.db\.migrations(?:\.operations)?(?:\.\w+)? import (?:\([^)]*\bRemoveConstraint\b|[^\n(]*\bRemoveConstraint\b|\*)", re.MULTILINE)
 DIRECT_IMPORT = re.compile(r"^from django\.db\.migrations(?:\.operations)?(?:\.\w+)? import .*\b(RemoveField|DeleteModel)\b", re.MULTILINE)
 PACKAGE_IMPORT = re.compile(r"^from deferred_migrations\.operations import (?P<names>.+)$", re.MULTILINE)
 DJANGO_IMPORT = re.compile(r"^from django\.db import .*\bmigrations\b.*$", re.MULTILINE)
@@ -18,8 +20,24 @@ class RewriteResult:
     problems: list[str] = field(default_factory=list)
 
 
-# Every assignment to atomic in the file, with any trailing comment, so a later one cannot silently override the edit.
-ATOMIC_ASSIGNMENT = re.compile(r"^(?P<indent>[ \t]*)atomic[ \t]*=[ \t]*(?P<value>[^#\n]*?)[ \t]*(?P<comment>#[^\n]*)?$", re.MULTILINE)
+# The assignment on one line, keeping any trailing comment.
+ATOMIC_LINE = re.compile(r"^(?P<indent>[ \t]*)atomic[ \t]*=[ \t]*(?P<value>[^#\n]*?)[ \t]*(?P<comment>#[^\n]*)?$")
+
+
+# Every class-level assignment to atomic in the file, found by parsing it: text in a docstring or comment, or a RunPython(atomic=...) keyword, is not one.
+def atomic_assignments(text: str) -> list[ast.Assign | ast.AnnAssign] | None:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+
+    return [
+        statement
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+        for statement in node.body
+        if (isinstance(statement, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "atomic" for target in statement.targets)) or (isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name) and statement.target.id == "atomic")
+    ]
 
 
 def rewrite_migration_source(source: str, remove_field_count: int, delete_model_count: int, remove_constraint_count: int = 0, make_non_atomic: bool = False) -> RewriteResult:
@@ -73,20 +91,26 @@ def rewrite_migration_source(source: str, remove_field_count: int, delete_model_
         if (dependencies := DEPENDENCIES_OPEN.search(text) or DEPENDENCIES_EMPTY.search(text)) is None:
             return RewriteResult(source, False, ["Could not find the dependencies list to add atomic = False before."])
 
-        # Only class attributes, at the indentation of dependencies: a RunPython(..., atomic=True) keyword on its own line is not the migration's setting.
-        assignments = [match for match in ATOMIC_ASSIGNMENT.finditer(text) if match.group("indent") == dependencies.group("indent")]
+        if (assignments := atomic_assignments(text)) is None:
+            return RewriteResult(source, False, ["The migration could not be parsed to find its atomic setting; set atomic = False by hand."])
 
         if len(assignments) > 1:
             return RewriteResult(source, False, ["The migration assigns atomic more than once; set atomic = False by hand."])
 
-        if assignments and assignments[0].group("value") not in ("True", "False"):
-            return RewriteResult(source, False, [f"The migration sets atomic = {assignments[0].group('value')}, which the rewriter cannot change; set atomic = False by hand."])
+        if assignments:
+            statement = assignments[0]
+            lines = text.split("\n")
+            match = ATOMIC_LINE.match(lines[statement.lineno - 1]) if statement.lineno == statement.end_lineno else None
+            value = statement.value
 
-        if assignments and assignments[0].group("value") == "True":
-            match = assignments[0]
-            comment = f"  {match.group('comment')}" if match.group("comment") else ""
-            text = text[: match.start()] + f"{match.group('indent')}atomic = False{comment}" + text[match.end() :]
-        elif not assignments:
+            if match is None or not isinstance(value, ast.Constant) or value.value not in (True, False):
+                return RewriteResult(source, False, ["The migration sets atomic in a form the rewriter cannot change; set atomic = False by hand."])
+
+            if value.value is True:
+                comment = f"  {match.group('comment')}" if match.group("comment") else ""
+                lines[statement.lineno - 1] = f"{match.group('indent')}atomic = False{comment}"
+                text = "\n".join(lines)
+        else:
             indent = dependencies.group("indent")
             text = text[: dependencies.start()] + f"{indent}atomic = False\n\n" + text[dependencies.start() :]
 

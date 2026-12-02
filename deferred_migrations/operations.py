@@ -602,6 +602,17 @@ class AddFieldConcurrently(NotInTransactionMixin, AddField):
         return f"Add field {self.name} to {self.model_name} without blocking writes"
 
 
+# Mirrors BaseDatabaseSchemaEditor._create_unique_sql: a UniqueConstraint with a condition, include, opclasses or expressions is created as a unique index, any other as a table constraint.
+def stored_as(constraint: models.BaseConstraint) -> str:
+    if isinstance(constraint, models.UniqueConstraint):
+        return "unique_index" if constraint.condition or constraint.include or constraint.opclasses or constraint.expressions else "constraint"
+
+    if isinstance(constraint, models.CheckConstraint):
+        return "constraint"
+
+    return "either"
+
+
 # A non-atomic migration interrupted after the drop is re-run from its first operation, where a plain RemoveConstraint would fail on the constraint it already dropped.
 class RemoveConstraintIfExists(RemoveConstraint):
     def database_forwards(self, app_label: str, schema_editor: BaseDatabaseSchemaEditor, from_state: ProjectState, to_state: ProjectState) -> None:
@@ -620,10 +631,10 @@ class RemoveConstraintIfExists(RemoveConstraint):
 
         super().database_backwards(app_label, schema_editor, from_state, to_state)
 
-    # state is whichever side of the operation still has the constraint, so its kind decides whether an index can stand for it.
+    # state is whichever side of the operation still has the constraint, so its kind says where Django keeps it.
     def exists(self, schema_editor: BaseDatabaseSchemaEditor, model: type[models.Model], state: ProjectState, app_label: str) -> bool:
         constraint = state.models[app_label, self.model_name_lower].get_constraint_by_name(self.name)
-        return constraint_exists(schema_editor, model._meta.db_table, self.name, include_indexes=not isinstance(constraint, models.CheckConstraint))
+        return constraint_exists(schema_editor, model._meta.db_table, self.name, stored_as=stored_as(constraint))
 
     def describe(self) -> str:
         return f"Remove constraint {self.name} from model {self.model_name} if it exists"

@@ -136,6 +136,13 @@ def changes_schema(operation: Operation, app_label: str, models_before: Mapping[
     if isinstance(operation, STATE_ONLY_OPERATIONS):
         return False
 
+    # Django's own no-ops, which a generated or squashed migration uses as a placeholder; any other SQL or code is assumed to change the schema.
+    if isinstance(operation, RunSQL) and operation.sql == RunSQL.noop:
+        return False
+
+    if isinstance(operation, RunPython) and operation.code is RunPython.noop:
+        return False
+
     if isinstance(operation, AlterField) and not isinstance(operation, SetNotNull):
         before = models_before.get((app_label, operation.model_name_lower))
         old = None if before is None else before.fields.get(operation.name)
