@@ -1152,3 +1152,30 @@ def test_rewrite_ignores_atomic_in_a_docstring() -> None:
     assert result.problems == []
     assert '    """\n    atomic = True\n    """\n' in result.source
     assert "    atomic = False\n\n    dependencies = [" in result.source
+
+
+# --- Review round 2 ---------------------------------------------------------------------------------------------------
+
+
+# E107 runs over every operation makemigrations is about to write, so judging one must not change it: an options dict that gained `indexes` and `constraints` would be written into the file.
+def test_judging_a_create_model_leaves_its_options_unchanged() -> None:
+    created = migrations.CreateModel("Ledger", [("id", models.BigAutoField(primary_key=True))], options={"ordering": ["id"]})
+
+    e107_messages([created, DeferredRemoveField("report", "account")])
+
+    assert created.options == {"ordering": ["id"]}
+
+
+# A swapped-out model has no table of its own, so creating it runs no SQL beside the drop.
+@pytest.mark.parametrize(
+    ("swapped_to", "expected"),
+    [
+        pytest.param("shop.User", 0, id="swapped out"),
+        pytest.param("shop.LegacyUser", 1, id="the setting names this model"),
+    ],
+)
+def test_e107_creating_a_swapped_out_model_is_not_ddl(settings: Settings, swapped_to: str, expected: int) -> None:
+    settings.DM_TEST_SWAPPABLE_USER = swapped_to
+    created = migrations.CreateModel("LegacyUser", [("id", models.BigAutoField(primary_key=True))], options={"swappable": "DM_TEST_SWAPPABLE_USER"})
+
+    assert len(e107_messages([created, DeferredRemoveField("report", "account")])) == expected

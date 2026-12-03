@@ -151,7 +151,8 @@ def changes_schema(operation: Operation, app_label: str, models_before: Mapping[
 
     # A proxy, unmanaged or swapped-out model has no table, so creating or deleting one runs no SQL.
     if isinstance(operation, CreateModel):
-        return has_own_table(ModelState(app_label, operation.name, [], options=operation.options))
+        # A copy: ModelState adds `indexes` and `constraints` to the dict it is given, and this one is the operation's own, which makemigrations is about to write.
+        return has_own_table(ModelState(app_label, operation.name, [], options=dict(operation.options)))
 
     if isinstance(operation, DeleteModel):
         before = models_before.get((app_label, operation.name_lower))
