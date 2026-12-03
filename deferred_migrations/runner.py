@@ -16,7 +16,7 @@ from django.db.models import F
 from django.utils import timezone
 
 from deferred_migrations.locking import ddl_lock_timeout
-from deferred_migrations.locking import is_lock_timeout
+from deferred_migrations.locking import is_lock_conflict
 from deferred_migrations.locking import lock_retries_setting
 from deferred_migrations.locking import retry_delay_seconds
 from deferred_migrations.models import DeferredOperation
@@ -156,7 +156,7 @@ def execute_row(connection: BaseDatabaseWrapper, row: DeferredOperation, sleep: 
 
             return None
         except DatabaseError as error:
-            if is_lock_timeout(error) and attempt < attempts:
+            if is_lock_conflict(error) and attempt < attempts:
                 sleep(retry_delay_seconds(attempt))
                 continue
 

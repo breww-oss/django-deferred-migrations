@@ -38,6 +38,24 @@ def column_exists(schema_editor: BaseDatabaseSchemaEditor, table: str, column: s
         return column in {info.name for info in connection.introspection.get_table_description(cursor, table)}
 
 
+CONSTRAINT_ROW = "EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass(%s) AND conname = %s)"
+UNIQUE_INDEX = "EXISTS (SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE i.indrelid = to_regclass(%s) AND ic.relname = %s AND i.indisunique)"
+
+
+# stored_as says where Django keeps the constraint: "constraint" for a table constraint (pg_constraint), "unique_index" for a UniqueConstraint Django builds as a unique index (one with a condition, include, opclasses or expressions), or "either" when the kind is unknown.
+# Looking only where Django keeps it means an unrelated object that happens to share the name, such as an ordinary index left by a half-finished replacement, cannot make a dropped constraint look present.
+# The table is resolved by to_regclass from the name Django quotes into its DDL, so a schema-qualified db_table such as '"billing"."orders"' finds the same relation the DDL acts on.
+def constraint_exists(schema_editor: BaseDatabaseSchemaEditor, table: str, name: str, stored_as: str = "either") -> bool:
+    relation = schema_editor.quote_name(table)
+    # quote_name leaves a name already wrapped in double quotes as it is, so PostgreSQL stores it without them.
+    stored_name = name[1:-1] if len(name) > 1 and name.startswith('"') and name.endswith('"') else name
+    checks = {"constraint": [CONSTRAINT_ROW], "unique_index": [UNIQUE_INDEX], "either": [CONSTRAINT_ROW, UNIQUE_INDEX]}[stored_as]
+
+    with schema_editor.connection.cursor() as cursor:
+        cursor.execute(f"SELECT {' OR '.join(checks)}", [value for _ in checks for value in (relation, stored_name)])
+        return cursor.fetchone()[0]
+
+
 def column_is_not_null(schema_editor: BaseDatabaseSchemaEditor, table: str, column: str) -> bool | None:
     if not table_exists(schema_editor, table):
         return None

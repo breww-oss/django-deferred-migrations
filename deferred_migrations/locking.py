@@ -75,6 +75,11 @@ def is_lock_timeout(error: BaseException) -> bool:
     return find_in_chain(error, (psycopg_errors.LockNotAvailable,)) is not None
 
 
+# PostgreSQL rolls back the statement it picks as a deadlock victim, so outside a transaction that statement is as safe to retry as one that timed out waiting for its lock.
+def is_lock_conflict(error: BaseException) -> bool:
+    return find_in_chain(error, (psycopg_errors.LockNotAvailable, psycopg_errors.DeadlockDetected)) is not None
+
+
 def set_lock_timeout(connection: BaseDatabaseWrapper, value: str, local: bool) -> None:
     with connection.cursor() as cursor:
         cursor.execute("SELECT set_config('lock_timeout', %s, %s)", [value, local])
@@ -116,7 +121,8 @@ def ddl_lock_timeout(connection: BaseDatabaseWrapper, sleep: Callable[[float], N
                 original_execute(self, sql, params)
                 return None
             except DatabaseError as error:
-                if not is_lock_timeout(error):
+                # A concurrent build that deadlocks leaves an INVALID index, which re-running the statement alone would skip (IF NOT EXISTS). It goes up to migrate_pre_deploy instead, whose re-run repeats the operation's own clean-up. Concurrent statements wait without a lock timeout, so a deadlock is their only lock conflict.
+                if not is_lock_conflict(error) or is_concurrent_statement(sql):
                     raise
 
                 if attempt == attempts:

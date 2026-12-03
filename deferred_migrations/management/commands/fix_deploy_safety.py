@@ -7,17 +7,21 @@ from django.core.management import BaseCommand
 from django.db import DEFAULT_DB_ALIAS
 from django.db import connections
 from django.db.migrations.loader import MigrationLoader
+from django.db.migrations.operations import DeleteModel
+from django.db.migrations.operations import RemoveConstraint
+from django.db.migrations.operations import RemoveField
 
+from deferred_migrations.autofix import should_run_outside_transaction
 from deferred_migrations.safety.rewrite import rewrite_migration_source
 from deferred_migrations.safety.rules import RENAME_RECORD_DEPENDENCY
 from deferred_migrations.safety.rules import required_queue_dependency
 from deferred_migrations.safety.walker import check_installed_project
 
-FIXABLE = {"E001", "E002", "E008"}
+FIXABLE = {"E001", "E002", "E008", "E107"}
 
 
 class Command(BaseCommand):
-    help = "Rewrite plain RemoveField / DeleteModel into their deferred versions and add the queue dependency."
+    help = "Rewrite plain RemoveField / DeleteModel into their deferred versions, add the queue dependency, and move foreign key drops out of a transaction."
     requires_system_checks = []
 
     def add_arguments(self, parser: ArgumentParser) -> None:
@@ -31,12 +35,31 @@ class Command(BaseCommand):
         applied = set(MigrationLoader(connections[database], ignore_no_migrations=True).applied_migrations)
         findings = [finding for finding in check_installed_project(applied, database) if (app_label is None or finding.app_label == app_label) and (migration_name is None or finding.migration_name == migration_name)]
         by_migration: dict[tuple[str, str], Counter[str]] = {}
+        outside_transaction: dict[tuple[str, str], bool] = {}
+        removal_findings = Counter((finding.app_label, finding.migration_name, finding.rule_id) for finding in findings if finding.rule_id in ("E001", "E002"))
 
         for finding in findings:
-            # The rewriter can only add the 0001 dependency; a DeferredRenameModel needs 0002, which is left for a person.
-            needs_rename_record = finding.rule_id == "E008" and required_queue_dependency(loader.graph.nodes[(finding.app_label, finding.migration_name)]) == RENAME_RECORD_DEPENDENCY
+            key = (finding.app_label, finding.migration_name)
 
-            if finding.rule_id in FIXABLE and not needs_rename_record:
+            # Only a fixable finding is looked up: an E010 names a baseline migration that is not in the graph at all.
+            if finding.rule_id not in FIXABLE:
+                self.stdout.write(f"Needs a decision: {finding.format()}")
+                continue
+
+            migration = loader.graph.nodes[key]
+            # The rewriter can only add the 0001 dependency; a DeferredRenameModel needs 0002, which is left for a person.
+            needs_rename_record = finding.rule_id == "E008" and required_queue_dependency(migration) == RENAME_RECORD_DEPENDENCY
+
+            if key not in outside_transaction:
+                # The eligibility check defers every plain removal, but the rewriter only rewrites those with a finding to fix; a suppressed one keeps its text, so the migration only leaves its transaction when every plain removal has one.
+                plain_removals = Counter("E001" if type(operation) is RemoveField else "E002" for operation in migration.operations if type(operation) in (RemoveField, DeleteModel))
+                every_removal_fixed = all(plain_removals[rule_id] == removal_findings[(*key, rule_id)] for rule_id in ("E001", "E002"))
+                outside_transaction[key] = migration.atomic and every_removal_fixed and should_run_outside_transaction(key[0], migration.operations, loader.graph.make_state(nodes=key, at_end=False, real_apps=loader.unmigrated_apps))
+
+            # An E107 is fixed by making the whole migration non-atomic, which only works when everything in it can be re-run.
+            needs_split = finding.rule_id == "E107" and not outside_transaction[key]
+
+            if not needs_rename_record and not needs_split:
                 by_migration.setdefault((finding.app_label, finding.migration_name), Counter())[finding.rule_id] += 1
             else:
                 self.stdout.write(f"Needs a decision: {finding.format()}")
@@ -44,7 +67,9 @@ class Command(BaseCommand):
         for key, counts in sorted(by_migration.items()):
             migration = loader.graph.nodes[key]
             path = Path(sys.modules[migration.__class__.__module__].__file__)
-            result = rewrite_migration_source(path.read_text(), counts["E001"], counts["E002"])
+            non_atomic = outside_transaction[key]
+            remove_constraints = sum(type(operation) is RemoveConstraint for operation in migration.operations) if non_atomic else 0
+            result = rewrite_migration_source(path.read_text(), counts["E001"], counts["E002"], remove_constraints, make_non_atomic=non_atomic)
 
             if result.problems:
                 for problem in result.problems:

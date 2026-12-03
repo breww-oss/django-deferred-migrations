@@ -112,6 +112,7 @@ The package ships a `makemigrations` command that runs whichever `makemigrations
 - A plain `RemoveField` or `DeleteModel` is written as `DeferredRemoveField` or `DeferredDeleteModel`.
 - A rename you confirm is written deploy-safe, when it is eligible: see [Renaming a field](#renaming-a-field) and [Renaming a model](#renaming-a-model).
 - `AddField`, `AddIndex` and `AddConstraint` (unique or check) that would lock an existing table are written as `AddFieldConcurrently`, `AddIndexConcurrently` and `AddConstraintConcurrently`. A migration left holding only work that is safe to re-run becomes `atomic = False`, unless it also holds `RunSQL` or `RunPython`: hand-written code is never made non-atomic without its author choosing that. Otherwise the builds move to a non-atomic follow-up migration, and other migrations generated in the same run that depended on the original are pointed at it. When neither is safe, the operation is left as written and reported: when a later migration in the same app from the same run follows it, or when `RunSQL` or `RunPython` follows the build in the same migration, since hand-written code may read what the build creates and moving the build would run it too late.
+- A deferred removal that drops a foreign key constraint (a `ForeignKey` or `OneToOneField` with a constraint, an auto-created many-to-many through table, or a deleted model that has either) runs outside a transaction, because inside one it can deadlock ([E107](#e107)). When everything in its migration is safe to re-run, the migration becomes `atomic = False` in place, with any `RemoveConstraint` written as `RemoveConstraintIfExists`; hand-written `RunSQL` or `RunPython` again rules this out. Otherwise, when the drop shares its transaction with other DDL, the removal moves to a non-atomic follow-up migration, taking with it any later operation that needs it to have run first (an operation on the removed field or model, a deletion of a model its foreign keys point at, any operation on a field a `to_field` points at, and any constraint removal or `unique_together` change on that field's model) and anything that in turn needs those. Other operations stay where they are, including changes to other fields of the same model and to other fields of the model the foreign key points at. A removal that drops exactly one foreign key constraint and whose only neighbours run no SQL (an `AlterField` that changes only `help_text`, `choices` or similar, a proxy or unmanaged model, Django's `RunSQL.noop` or `RunPython.noop`) is not reported by E107 and also stays where it is; one that drops several, such as an auto-created many-to-many field, is reported and moved regardless. Its one statement can still deadlock with a request; it then fails fast, and `migrate_pre_deploy` retries the migration. When moving is not safe the removal is left in place and reported as E107: when `RunSQL`, `RunPython` or `SeparateDatabaseAndState` follows it, when an operation that needs it cannot be re-run, or when a later migration in the same app from the same run follows it.
 - A migration that uses the package's operations gets the dependency it needs.
 - Anything else the safety check would flag is written as generated, and the command lists each finding and ends with a summary such as `2 migrations made deploy-safe; 1 finding needs a manual fix (see the fixing-deploy-safety skill).`
 
@@ -383,6 +384,26 @@ operations = [DeferredDeleteModel(name="OldThing")]
 
 Before the rollout it drops the table's outgoing foreign key constraints, and those of its auto-created many-to-many through tables, then queues `DROP TABLE IF EXISTS` for the through tables and the table.
 
+### Foreign key drops and deadlocks
+
+Dropping a foreign key constraint removes its triggers from the referenced table as well, so it takes an `ACCESS EXCLUSIVE` lock on both tables. Inside a transaction every lock is held until the migration commits, so a migration that drops `report.brewery_id`'s constraint and then `report.created_by_id`'s holds `brewery` while it waits for `user`, and a request that locks `user` and then `brewery` deadlocks with it. [E107](#e107) flags that shape, and `makemigrations` writes these removals into a non-atomic migration, where each drop commits on its own and a deadlock, like a lock timeout, is retried (see [Lock safety](#lock-safety)).
+
+A non-atomic migration must survive being re-run from its first operation, which Django's `RemoveConstraint` does not: it fails once the constraint is gone. Use `RemoveConstraintIfExists`, which has the same arguments and does nothing when the constraint or unique index is already gone (and, reversed, when it already exists):
+
+```python
+from deferred_migrations.operations import DeferredRemoveField
+from deferred_migrations.operations import RemoveConstraintIfExists
+
+atomic = False
+
+dependencies = [("deferred_migrations", "0001_initial"), ("reporting", "0048_previous")]
+operations = [
+    RemoveConstraintIfExists(model_name="report", name="report_title_uniq"),
+    DeferredRemoveField(model_name="report", name="brewery"),
+    DeferredRemoveField(model_name="report", name="created_by"),
+]
+```
+
 ### Changing a GeneratedField
 
 Django cannot alter a `GeneratedField`, and PostgreSQL refuses to change the type of a column one depends on. Remove it and add it again **in the same atomic migration**; old code never sees the gap, so this stays a plain `RemoveField` + `AddField` and [E001](#e001) allows it:
@@ -625,6 +646,7 @@ sales.0220_remove_invoice_legacy_ref[0] deferred_migrations.E001: RemoveField('i
 | [E104](#e104) | `AddField` that rewrites the table | |
 | [E105](#e105) | A concurrent operation in an atomic migration | |
 | [E106](#e106) | A non-atomic migration holding an operation that cannot be re-run | |
+| [E107](#e107) | Several foreign key drops, or one beside other DDL, in one transaction | When everything in the migration can be re-run and none of it is `RunSQL` or `RunPython` |
 
 ### E001
 
@@ -793,13 +815,23 @@ sales.0220_remove_invoice_legacy_ref[0] deferred_migrations.E001: RemoveField('i
 
 ### E106
 
-**Triggers:** an `atomic = False` migration containing an operation that fails if the migration is re-run after an interruption: anything other than `deferred_migrations`'s own `AddIndexConcurrently`, `AddFieldConcurrently`, `AddConstraintConcurrently`, `BackfillColumnSync`, `BackfillNotNull`, `SetNotNull`, `DeferredRemoveField` and `DeferredDeleteModel`, Django's `RemoveIndexConcurrently`, `ValidateConstraint`, `RunSQL`, `RunPython`, `AlterModelOptions` and `AlterModelManagers`, and `SeparateDatabaseAndState` whose database operations are all of those. `DeferredRenameModel`, `InstallColumnSync` and `InstallNotNullFill` are not on that list, because each queues a row keyed by its position in the migration, and a re-run would queue a duplicate. Django's own `AddIndexConcurrently` and `AddConstraintNotValid` are flagged too, because both fail once their object exists.
+**Triggers:** an `atomic = False` migration containing an operation that fails if the migration is re-run after an interruption: anything other than `deferred_migrations`'s own `AddIndexConcurrently`, `AddFieldConcurrently`, `AddConstraintConcurrently`, `BackfillColumnSync`, `BackfillNotNull`, `SetNotNull`, `DeferredRemoveField`, `DeferredDeleteModel` and `RemoveConstraintIfExists`, Django's `RemoveIndexConcurrently`, `ValidateConstraint`, `RunSQL`, `RunPython`, `AlterModelOptions` and `AlterModelManagers`, and `SeparateDatabaseAndState` whose database operations are all of those. `DeferredRenameModel`, `InstallColumnSync` and `InstallNotNullFill` are not on that list, because each queues a row keyed by its position in the migration, and a re-run would queue a duplicate. Django's own `AddIndexConcurrently` and `AddConstraintNotValid` are flagged too, because both fail once their object exists.
 
 `RunSQL` and `RunPython` are on the safe list because they are trusted, not because they were analysed: the check cannot read SQL or a callable, so their re-run safety is yours to establish. Flagging every one of them would mean a suppression on every data migration for a check that verified nothing about it. See [Adding a unique or foreign key constraint to an existing field](#adding-a-unique-or-foreign-key-constraint-to-an-existing-field) for what making a statement re-runnable looks like.
 
 **Why it is unsafe:** a non-atomic migration is recorded only when it finishes, so an interrupted one runs again from its first operation.
 
-**Fix:** move the operation to an atomic migration, or use the package's operation that does the same job.
+**Fix:** move the operation to an atomic migration, or use the package's operation that does the same job. For `RemoveConstraint` that is `RemoveConstraintIfExists`.
+
+**Guarantee:** `makemigrations` and `fix_deploy_safety` only make a migration non-atomic when every operation in it is on the list above and none is `RunSQL` or `RunPython`, and `makemigrations` refuses to write anything if a migration it made non-atomic would still fail this check. `migrate_pre_deploy` runs the check before it migrates, so a migration that fails it never runs.
+
+### E107
+
+**Triggers:** in an atomic migration, a `DeferredRemoveField` or `DeferredDeleteModel` that drops more than one foreign key constraint, or that drops one in a migration with any other operation that changes the schema, before or after it. A many-to-many removal drops two (one per side of the through table); a model deletion drops one per constrained foreign key and two per auto-created many-to-many field. Operations that run no SQL do not count as other DDL: `AlterModelOptions`, `AlterModelManagers`, a state-only `SeparateDatabaseAndState`, an `AlterField` that changes only attributes Django does not store in the database (`help_text`, `choices`, `verbose_name`, `blank`, `validators` and the like, but not `db_column`), `AlterConstraint`, Django's `RunSQL.noop` and `RunPython.noop`, and any operation on a proxy, unmanaged or swapped-out model, which Django skips.
+
+**Why it is unsafe:** see [Foreign key drops and deadlocks](#foreign-key-drops-and-deadlocks). Retrying the whole migration usually meets the same requests in the same order again, so it can fail every attempt.
+
+**Fix:** `atomic = False` on the migration, writing any `RemoveConstraint` as `RemoveConstraintIfExists`; `makemigrations` and `fix_deploy_safety` do this when every other operation in the migration can be re-run and none is `RunSQL` or `RunPython`. Otherwise move the removals that drop foreign keys, and anything after them that needs them, to their own `atomic = False` migration.
 
 ## Suppressions, baselines and third-party apps
 
@@ -836,7 +868,7 @@ All commands skip Django's system checks, and the rules are not registered as sy
 | Command | Options | Description |
 |---|---|---|
 | `check_deploy_safety` | `--unapplied-only`, `--database` | Runs the rules. Exits non-zero on any finding. Without `--unapplied-only` it needs no database connection |
-| `fix_deploy_safety` | `[app_label] [migration_name]`, `--database` | Never edits a migration already applied to `--database`. Rewrites `migrations.RemoveField(` and `migrations.DeleteModel(` to the deferred operations, adds the import and the queue dependency, and prints everything else that needs a decision. Idempotent. A file is only edited when the number of occurrences matches the number of findings; files that import `RemoveField` or `DeleteModel` directly are reported for a manual fix |
+| `fix_deploy_safety` | `[app_label] [migration_name]`, `--database` | Never edits a migration already applied to `--database`. Rewrites `migrations.RemoveField(` and `migrations.DeleteModel(` to the deferred operations, adds the import and the queue dependency, makes a migration whose deferred removals drop a foreign key `atomic = False` (writing `migrations.RemoveConstraint(` as `RemoveConstraintIfExists(`) when everything in it can be re-run, and prints everything else that needs a decision. Idempotent. A file is only edited when the number of occurrences matches the number of findings; files that import `RemoveField` or `DeleteModel` directly are reported for a manual fix |
 | `migrate_pre_deploy` | `--database` | Safety check, stale row cleanup, then `migrate` with the lock timeout and retry |
 | `migrate_post_deploy` | `--database`, `--wait-before-seconds N`, `--dry-run`, `--fail-on-error` | Runs the queue. Exits 0 when a row fails unless `--fail-on-error` is passed |
 | `migrate_full` | `--database`, `--prompt-before-post`, `--fail-on-error` | Local development only: `migrate_pre_deploy` then `migrate_post_deploy` with no wait, optionally asking in between |
@@ -883,11 +915,13 @@ The failure being prevented is a DDL statement waiting for a lock behind a long 
 - **Concurrent statements** run with no lock timeout: concurrent builds wait on open transactions by design, and that wait does not block reads or writes. The exemption is decided from the statement's leading keywords (`CREATE [UNIQUE] INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX ... CONCURRENTLY`, `REFRESH MATERIALIZED VIEW CONCURRENTLY`), not by looking for the word anywhere in the statement, so a column or table named `concurrently` keeps the timeout.
 - **`sqlmigrate`** output is unchanged.
 
-**Atomic migrations.** Each statement runs after `SET LOCAL lock_timeout`, and the previous value is restored after it succeeds. On a lock timeout the migration rolls back, and `migrate_pre_deploy` waits with exponential backoff and full jitter and runs `migrate` again, which resumes at the rolled-back migration. After `DEFERRED_MIGRATIONS_LOCK_RETRIES` attempts it raises `CommandError`, so a deploy aborts with old code still serving.
+**Deadlocks** are retried like lock timeouts wherever a lock timeout is, since PostgreSQL rolls back the statement or transaction it picks as the victim. The migration is usually the victim, because it started waiting first and so runs the deadlock check first.
 
-**Non-atomic migrations.** The single statement that timed out is retried in place with backoff and jitter; earlier work in the migration, such as a backfill, is not repeated. When retries are exhausted it raises `CommandError` rather than re-running the migration from its first operation. The exception is a lock timeout inside an atomic step of a non-atomic migration, such as `RunPython(atomic=True)`: that follows the atomic rule, so `migrate` runs again and restarts the unrecorded migration from its first operation, which is harmless because the operations are idempotent.
+**Atomic migrations.** Each statement runs after `SET LOCAL lock_timeout`, and the previous value is restored after it succeeds. On a lock timeout or deadlock the migration rolls back, and `migrate_pre_deploy` waits with exponential backoff and full jitter and runs `migrate` again, which resumes at the rolled-back migration. After `DEFERRED_MIGRATIONS_LOCK_RETRIES` attempts it raises `CommandError`, so a deploy aborts with old code still serving.
 
-**Backfills** run each batch in its own short transaction with `SET LOCAL lock_timeout` and retry, so a batch blocked on one locked row never holds its other row locks for long.
+**Non-atomic migrations.** The single statement that timed out or deadlocked is retried in place with backoff and jitter; earlier work in the migration, such as a backfill, is not repeated. When retries are exhausted it raises `CommandError` rather than re-running the migration from its first operation. Two exceptions follow the atomic rule instead. One is a lock timeout or deadlock inside an atomic step of a non-atomic migration, such as `RunPython(atomic=True)`. The other is a deadlock in a concurrent build (`CREATE INDEX CONCURRENTLY` and the like), which leaves an INVALID index that the operation must clean up before it builds again. Either way, `migrate` runs again and restarts the unrecorded migration from its first operation, which is harmless because the operations are idempotent.
+
+**Backfills** run each batch in its own short transaction with `SET LOCAL lock_timeout` and retry a batch that timed out or deadlocked, so a batch blocked on one locked row never holds its other row locks for long.
 
 **Queue rows** each run in their own transaction with the timeout, retried the same way. A row that exhausts its retries is recorded as `failed`.
 
@@ -954,6 +988,8 @@ The maximum is 10,000 rows because the rate counts rows scanned, not written: af
 #### Interrupted non-atomic migrations
 
 A non-atomic migration commits queue rows as each operation runs but is only recorded as applied at the end. If the deploy aborts and the migration is then edited, stale rows would sit under the keys its operations use, and queueing skips a key that already has a row, so the corrected row would never be written. `migrate_pre_deploy` therefore deletes `pending` and `failed` rows whose migration is not recorded as applied but is still in the migration graph, trigger drops included: Django re-runs an unrecorded migration from its first operation, and every operation re-queues its rows. A row whose migration has left the graph is a different case - nothing is going to re-queue it - and is kept, as described under [squashing and `migrate --prune`](#limitations-and-faq).
+
+Re-running the deploy is the way out of an interrupted non-atomic migration. Reverting the change instead leaves whatever its operations already did, because the migration was never recorded and so is never reversed; an atomic migration would have rolled it back. A foreign key constraint a deferred removal dropped stays dropped, a column it relaxed stays nullable or keeps the default it was given, and the drops it queued stay in the queue, reported as left alone on every `migrate_post_deploy` run. If you revert, re-create the constraints and restore the columns by hand, and skip each queued drop with `deferred_migrations_resolve <id> --skip`.
 
 **Re-adding a name whose drop has not run.** If a new migration adds a column or table with the same name as one whose drop has not run, the `AddField`, `AddFieldConcurrently` or `CreateModel` fails before any new code runs, and `migrate_pre_deploy` raises a `CommandError` naming the row that holds the name. `AddFieldConcurrently` never adopts such a column. Run the previous release's post-deploy phase first, or use a different name. A skipped drop never runs at all, so it holds its name for good: the error says so, and frees it only by `deferred_migrations_resolve --unskip` followed by `migrate_post_deploy`.
 

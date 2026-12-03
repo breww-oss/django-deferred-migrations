@@ -30,7 +30,9 @@ from django.db.migrations.operations import RunSQL
 from django.db.migrations.operations import SeparateDatabaseAndState
 from django.db.migrations.operations.base import Operation
 from django.db.migrations.operations.models import IndexOperation
+from django.db.migrations.state import ModelState
 from django.db.migrations.state import ProjectState
+from django.db.migrations.utils import resolve_relation
 from django.db.models import Field
 
 from deferred_migrations.checks import PACKAGE
@@ -45,14 +47,20 @@ from deferred_migrations.operations import DeferredDeleteModel
 from deferred_migrations.operations import DeferredRemoveField
 from deferred_migrations.operations import DeferredRenameModel
 from deferred_migrations.operations import InstallColumnSync
+from deferred_migrations.operations import RemoveConstraintIfExists
 from deferred_migrations.operations import SetNotNull
 from deferred_migrations.safety.baselines import is_first_party
 from deferred_migrations.safety.baselines import read_baseline
 from deferred_migrations.safety.findings import Finding
+from deferred_migrations.safety.rules import changes_schema
+from deferred_migrations.safety.rules import foreign_key_drop_problem
+from deferred_migrations.safety.rules import foreign_keys_dropped
 from deferred_migrations.safety.rules import is_constant_default
 from deferred_migrations.safety.rules import is_safe_to_rerun
+from deferred_migrations.safety.rules import removed_model_name
 from deferred_migrations.safety.rules import required_queue_dependency
 from deferred_migrations.safety.walker import check_graph
+from deferred_migrations.safety.walker import touched_model_keys
 
 
 @dataclass
@@ -170,6 +178,143 @@ def runs_hand_written_code(operation: Operation) -> bool:
     return isinstance(operation, (RunSQL, RunPython))
 
 
+# Matched by exact type, like the other swaps: only Django's own RemoveConstraint is known to fail on a re-run once its constraint is gone.
+def rerun_safe_version(operation: Operation) -> Operation:
+    if type(operation) is RemoveConstraint:
+        return RemoveConstraintIfExists(operation.model_name, operation.name)
+
+    return operation
+
+
+# Matched by exact type: the deferred operations subclass these.
+def deferred_version(operation: Operation) -> Operation:
+    if type(operation) is RemoveField:
+        return DeferredRemoveField(operation.model_name, operation.name)
+
+    if type(operation) is DeleteModel:
+        return DeferredDeleteModel(operation.name)
+
+    return operation
+
+
+# Whether an atomic migration, once its removals are deferred, drops a foreign key and can run outside a transaction as it is.
+def should_run_outside_transaction(app_label: str, operations: list[Operation], state: ProjectState) -> bool:
+    candidate = [rerun_safe_version(deferred_version(operation)) for operation in operations]
+
+    if not all(is_safe_to_rerun(operation) and not runs_hand_written_code(operation) for operation in candidate):
+        return False
+
+    state = state.clone()
+
+    for operation in candidate:
+        if isinstance(operation, (DeferredRemoveField, DeferredDeleteModel)) and foreign_keys_dropped(operation, removed_model_state(state, app_label, operation)) > 0:
+            return True
+
+        operation.state_forwards(app_label, state)
+
+    return False
+
+
+def removed_model_state(state: ProjectState, app_label: str, operation: DeferredRemoveField | DeferredDeleteModel) -> ModelState | None:
+    return state.models.get((app_label, removed_model_name(operation)))
+
+
+# A hand-written migration can name the target without its app ("Owner") or as "self", which Django resolves against the owning model.
+def related_model_keys(model_state: ModelState, relation: Field) -> set[tuple[str, str]]:
+    if relation.remote_field is None or not isinstance(relation.remote_field.model, str):
+        return set()
+
+    return {resolve_relation(relation.remote_field.model, model_state.app_label, model_state.name_lower)}
+
+
+# The non-primary-key target fields (to_field) the removed foreign keys point at: changing one, say dropping its unique constraint, fails while a constraint still depends on it.
+def related_field_keys(model_state: ModelState, relation: Field) -> set[tuple[str, str, str]]:
+    if relation.many_to_many or (target_field := getattr(relation.remote_field, "field_name", None)) is None:
+        return set()
+
+    return {(*model_key, target_field) for model_key in related_model_keys(model_state, relation)}
+
+
+@dataclass
+class ForeignKeyDrop:
+    operation: DeferredRemoveField | DeferredDeleteModel
+    # Every model the removal's foreign keys point at.
+    related: set[tuple[str, str]]
+    # Every to_field target of the removal's foreign keys, as (app_label, model_name, field_name).
+    related_fields: set[tuple[str, str, str]]
+    can_deadlock: bool
+
+    @classmethod
+    def of(cls, operation: DeferredRemoveField | DeferredDeleteModel, model_state: ModelState, can_deadlock: bool) -> "ForeignKeyDrop":
+        if isinstance(operation, DeferredRemoveField):
+            fields = [model_state.fields[operation.name]] if operation.name in model_state.fields else []
+        else:
+            fields = list(model_state.fields.values())
+
+        related = set().union(*(related_model_keys(model_state, removed) for removed in fields))
+        related_fields = set().union(*(related_field_keys(model_state, removed) for removed in fields))
+        return cls(operation, related, related_fields, can_deadlock)
+
+    @property
+    def model_name_lower(self) -> str:
+        return removed_model_name(self.operation)
+
+    def removes(self, field_names: set[str]) -> bool:
+        return isinstance(self.operation, DeferredDeleteModel) or self.operation.name in field_names
+
+    # Whether a later operation must still run after this removal if the removal moves: one that uses the removed field or model, or deletes a model the removed foreign keys point at.
+    # Anything else on the same model, or on a model the keys point at, is valid on either side of the removal, so it stays where it is.
+    def is_needed_by(self, operation: Operation, app_label: str) -> bool:
+        to_field_models = {(model_app, model_name) for model_app, model_name, _ in self.related_fields}
+
+        # A to_field target must stay unique while the foreign key exists, and its uniqueness can come from a named constraint or unique_together on the target model. Removing any of those waits for the drop; telling which constraint backs the field is not worth the risk.
+        if isinstance(operation, (RemoveConstraint, AlterConstraint)) and (app_label, operation.model_name_lower) in to_field_models:
+            return True
+
+        if isinstance(operation, AlterUniqueTogether) and (app_label, operation.name_lower) in to_field_models:
+            return True
+
+        # Index and constraint operations claim to reference every model, so they are matched on their own model and fields instead.
+        if isinstance(operation, IndexOperation):
+            if operation.model_name_lower != self.model_name_lower:
+                return False
+
+            if isinstance(operation, AddIndex):
+                return self.removes(option_field_names(operation.index))
+
+            if isinstance(operation, AddConstraint):
+                return self.removes(option_field_names(operation.constraint))
+
+            return isinstance(self.operation, DeferredDeleteModel)
+
+        if isinstance(operation, (AlterUniqueTogether, AlterIndexTogether)):
+            return operation.name_lower == self.model_name_lower and self.removes({name for group in operation.option_value or () for name in group})
+
+        if isinstance(operation, DeleteModel) and (app_label, operation.name_lower) in self.related:
+            return True
+
+        if any(operation.references_field(model_name, field_name, model_app) for model_app, model_name, field_name in self.related_fields if model_app == app_label):
+            return True
+
+        if isinstance(self.operation, DeferredRemoveField):
+            return operation.references_field(self.operation.model_name_lower, self.operation.name, app_label)
+
+        return operation.references_model(self.operation.name_lower, app_label)
+
+
+# For an operation that moves only because it needs a removal, anything later that touches the same models must move with it.
+def needs_moved_operation(operation: Operation, moved: Operation, app_label: str) -> bool:
+    touched = touched_model_keys(app_label, moved)
+
+    if isinstance(operation, IndexOperation):
+        return (app_label, operation.model_name_lower) in touched
+
+    if isinstance(operation, (AlterUniqueTogether, AlterIndexTogether)):
+        return (app_label, operation.name_lower) in touched
+
+    return any(operation.references_model(model_name, model_app) for model_app, model_name in touched)
+
+
 def rename_follow_up_suffix(operations: list[Operation]) -> str:
     removals = [operation for operation in operations if isinstance(operation, DeferredRemoveField)]
 
@@ -177,6 +322,13 @@ def rename_follow_up_suffix(operations: list[Operation]) -> str:
         return f"rename_{removals[0].model_name_lower}_{removals[0].name}_to_{removals[0].renamed_to}_backfill"
 
     return "backfill_renamed_columns"
+
+
+def removal_follow_up_suffix(operations: list[Operation]) -> str:
+    if len(operations) == 1:
+        return f"{operations[0].migration_name_fragment}_foreign_keys"
+
+    return "drop_foreign_keys"
 
 
 def concurrent_follow_up_suffix(operations: list[Operation]) -> str:
@@ -196,6 +348,8 @@ class AutoFixer:
         self.loader = MigrationLoader(None, ignore_no_migrations=True)
         self.graph = self.build_graph()
         self.follow_ups: dict[str, Migration] = {}
+        # Every migration this run took out of a transaction, which must hold nothing that fails on a re-run.
+        self.made_non_atomic: set[tuple[str, str]] = set()
 
     def run(self) -> FixReport:
         self.expand_field_renames()
@@ -204,9 +358,18 @@ class AutoFixer:
         findings = self.findings()
         self.defer_removals(findings)
         self.make_builds_concurrent(findings)
+        self.place_foreign_key_drops()
         self.add_queue_dependencies()
         self.report.findings = self.findings()
+        self.refuse_unsafe_non_atomic_migrations()
         return self.report
+
+    # A guard on the fixer itself: it only takes a migration out of a transaction when everything in it can be re-run, so an E106 here is a bug in this package, and writing the migration would let a half-applied deploy fail on its re-run.
+    def refuse_unsafe_non_atomic_migrations(self) -> None:
+        unsafe = [finding for finding in self.report.findings if finding.rule_id == "E106" and (finding.app_label, finding.migration_name) in self.made_non_atomic]
+
+        if unsafe:
+            raise CommandError("\n".join(["makemigrations made these migrations non-atomic although they cannot be re-run safely, so nothing was written. Please report this as a bug.", *(finding.format() for finding in unsafe)]))
 
     # The same scope as check_deploy_safety, which skips third-party apps that have no baseline.
     def fixes_app(self, app_label: str) -> bool:
@@ -332,6 +495,7 @@ class AutoFixer:
         number = max(MigrationAutodetector.parse_number(migration.name) or 0 for migration in migrations) + 1
         follow_up = Migration(f"{number:04d}_{suffix}", app_label)
         follow_up.atomic = False
+        self.made_non_atomic.add((app_label, follow_up.name))
         follow_up.dependencies = [(app_label, migrations[-1].name)]
         follow_up.operations = operations
         # Appended last so django-linear-migrations records it in max_migration.txt.
@@ -376,12 +540,10 @@ class AutoFixer:
             operation = migration.operations[finding.operation_index]
 
             # Matched by exact type: the deferred operations subclass these, and a finding on a SeparateDatabaseAndState points at the wrapper, which is left for a person.
-            if type(operation) is RemoveField:
-                migration.operations[finding.operation_index] = DeferredRemoveField(operation.model_name, operation.name)
-            elif type(operation) is DeleteModel:
-                migration.operations[finding.operation_index] = DeferredDeleteModel(operation.name)
-            else:
+            if (deferred := deferred_version(operation)) is operation:
                 continue
+
+            migration.operations[finding.operation_index] = deferred
 
             self.record_change(finding.app_label, migration, f"{operation.describe()} is deferred until after deploy")
 
@@ -410,6 +572,7 @@ class AutoFixer:
 
         if all(is_safe_to_rerun(operation) and not runs_hand_written_code(operation) for operation in migration.operations):
             migration.atomic = False
+            self.made_non_atomic.add((app_label, migration.name))
             self.record_change(app_label, migration, f"{described} builds without blocking writes in a non-atomic migration")
             return
 
@@ -478,6 +641,106 @@ class AutoFixer:
             migration.operations[index] = original
 
         self.report.notes.append(f"{app_label}.{migration.name}: {', '.join(original.describe() for original in originals.values())} left as written, which check_deploy_safety reports: {reason}.")
+
+    # A foreign key drop locks the referenced table until its transaction commits, so it runs outside one: there each statement commits as it goes and a lock timeout or deadlock is retried.
+    def place_foreign_key_drops(self) -> None:
+        for app_label, migrations in self.changes.items():
+            if not self.fixes_app(app_label):
+                continue
+
+            # A copy, because a follow-up appended here must not be visited again.
+            for migration in list(migrations):
+                if not migration.atomic or migration is self.follow_ups.get(app_label):
+                    continue
+
+                if (drops := self.foreign_key_drops(app_label, migration)) is not None:
+                    self.place_foreign_key_drops_of(app_label, migration, drops)
+
+    # Each deferred removal that drops a foreign key, keyed by its position; None when there is none.
+    def foreign_key_drops(self, app_label: str, migration: Migration) -> dict[int, ForeignKeyDrop] | None:
+        state = self.state_before(app_label, migration, 0)
+        ddl: set[int] = set()
+        removed: dict[int, ModelState] = {}
+
+        # One walk: each operation is judged against the state just before it runs.
+        for index, operation in enumerate(migration.operations):
+            if changes_schema(operation, app_label, state.models):
+                ddl.add(index)
+
+            if isinstance(operation, (DeferredRemoveField, DeferredDeleteModel)) and (model_state := removed_model_state(state, app_label, operation)) is not None:
+                # A clone: state_forwards changes model states in place.
+                removed[index] = model_state.clone()
+
+            operation.state_forwards(app_label, state)
+
+        drops = {index: ForeignKeyDrop.of(migration.operations[index], model_state, foreign_key_drop_problem(migration.operations[index], model_state, bool(ddl - {index})) is not None) for index, model_state in removed.items() if foreign_keys_dropped(migration.operations[index], model_state) > 0}
+        return drops or None
+
+    def place_foreign_key_drops_of(self, app_label: str, migration: Migration, drops: dict[int, ForeignKeyDrop]) -> None:
+        described = ", ".join(migration.operations[index].describe() for index in drops)
+        candidate = [rerun_safe_version(operation) for operation in migration.operations]
+
+        if all(is_safe_to_rerun(operation) and not runs_hand_written_code(operation) for operation in candidate):
+            migration.operations = candidate
+            migration.atomic = False
+            self.made_non_atomic.add((app_label, migration.name))
+            self.record_change(app_label, migration, f"{described} drops its foreign keys in a non-atomic migration, where a lock timeout or deadlock is retried")
+            return
+
+        # A foreign key drop that is the only DDL in its transaction cannot deadlock, so it is not worth splitting the migration for.
+        if not any(drop.can_deadlock for drop in drops.values()):
+            return
+
+        # Hand-written code is opaque, and a SeparateDatabaseAndState's state and database halves can each depend on the removal in ways the operations do not declare.
+        if any(runs_hand_written_code(operation) or isinstance(operation, SeparateDatabaseAndState) for operation in migration.operations[min(drops) + 1 :]):
+            self.leave_foreign_key_drops(app_label, migration, described, "RunSQL, RunPython or SeparateDatabaseAndState follows it, which may depend on it")
+            return
+
+        moving = set(drops)
+
+        for index in range(min(drops) + 1, len(migration.operations)):
+            if index in moving:
+                continue
+
+            operation = migration.operations[index]
+            needs_drop = any(drop.is_needed_by(operation, app_label) for position, drop in drops.items() if position < index)
+            # Checked against every operation already moving, not just the drops, so whatever needs a moved operation moves too.
+            needs_moved = any(needs_moved_operation(operation, migration.operations[position], app_label) for position in moving if position < index and position not in drops)
+
+            if not needs_drop and not needs_moved:
+                continue
+
+            if not is_safe_to_rerun(rerun_safe_version(migration.operations[index])):
+                self.leave_foreign_key_drops(app_label, migration, described, f"{migration.operations[index].describe()} follows it, depends on it and cannot be re-run safely")
+                return
+
+            moving.add(index)
+
+        migrations = self.changes[app_label]
+        position = migrations.index(migration)
+        follow_up = self.follow_ups.get(app_label)
+        moved = [rerun_safe_version(migration.operations[index]) for index in sorted(moving)]
+
+        if follow_up is not None and position + 1 < len(migrations) and migrations[position + 1] is follow_up:
+            # The follow-up already holds operations an earlier pass moved, which ran after these in the original migration. Appending would run them first, so any of them that needs a removal makes the split unsafe.
+            if (blocker := next((later for later in follow_up.operations if any(drop.is_needed_by(later, app_label) for drop in drops.values()) or any(needs_moved_operation(later, migration.operations[index], app_label) for index in moving if index not in drops)), None)) is not None:
+                self.leave_foreign_key_drops(app_label, migration, described, f"{blocker.describe()} was already moved to {follow_up.name} and depends on it")
+                return
+
+            follow_up.operations.extend(moved)
+        elif position == len(migrations) - 1 and self.allow_new_migrations:
+            follow_up = self.append_follow_up(app_label, moved, removal_follow_up_suffix(moved))
+        else:
+            reason = "--update cannot write the follow-up migration it needs" if position == len(migrations) - 1 else "a later migration in this app, generated in this run, follows it"
+            self.leave_foreign_key_drops(app_label, migration, described, reason)
+            return
+
+        migration.operations = [operation for index, operation in enumerate(migration.operations) if index not in moving]
+        self.record_change(app_label, migration, f"{described} drops its foreign keys outside a transaction, moved to {follow_up.name}")
+        self.repoint_dependents((app_label, migration.name), (app_label, follow_up.name))
+
+    def leave_foreign_key_drops(self, app_label: str, migration: Migration, described: str, reason: str) -> None:
+        self.report.notes.append(f"{app_label}.{migration.name}: {described} left in an atomic migration, which check_deploy_safety reports as E107: {reason}; split it by hand.")
 
     def add_queue_dependencies(self) -> None:
         for app_label, migrations in self.changes.items():

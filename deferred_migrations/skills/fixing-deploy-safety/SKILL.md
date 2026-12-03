@@ -9,7 +9,7 @@ Migrations run before new code rolls out, and old code keeps running until the r
 
 ## Order of work
 
-1. The package's `makemigrations` already writes plain removals, deletions and the queue dependency deploy-safe as it generates migrations. For a migration written by hand or generated before the package's `makemigrations` was in use, run `fix_deploy_safety`, which fixes E001, E002 and E008 in it.
+1. The package's `makemigrations` already writes plain removals, deletions and the queue dependency deploy-safe as it generates migrations. For a migration written by hand or generated before the package's `makemigrations` was in use, run `fix_deploy_safety`, which fixes E001, E002 and E008 in it, and E107 when everything in the migration can be re-run and none of it is `RunSQL` or `RunPython`.
 2. Run `check_deploy_safety`. Everything left needs a decision; use the table and recipes below.
 3. Verify in two phases: `migrate_pre_deploy`, exercise the new code against that schema, then `migrate_post_deploy`.
 
@@ -36,7 +36,8 @@ Migrations run before new code rolls out, and old code keeps running until the r
 | E103 | Constraint or unique/index together on an existing table | `AddConstraintConcurrently` (`makemigrations` writes it) |
 | E104 | `AddField` that rewrites the table (volatile `db_default`, stored generated column) | Nullable add, fill, `SetNotNull`, then add the `db_default` |
 | E105 | A concurrent operation in an atomic migration | `atomic = False` |
-| E106 | A non-atomic migration holding an operation that cannot be re-run | Move it to an atomic migration, or use the package's operation |
+| E106 | A non-atomic migration holding an operation that cannot be re-run | Move it to an atomic migration, or use the package's operation (`RemoveConstraintIfExists` for `RemoveConstraint`) |
+| E107 | A deferred removal that drops a foreign key in a transaction with other DDL, or drops several | `atomic = False` (`makemigrations` writes it), or split the foreign key drops into their own `atomic = False` migration |
 
 ## Recipes
 
@@ -185,7 +186,26 @@ Add the field nullable with no `db_default`, then follow the E004 recipe with th
 
 ### E105 / E106: non-atomic migrations
 
-Concurrent operations need `atomic = False`. Everything else in a non-atomic migration must survive being run twice, so keep plain operations such as `RemoveConstraint`, `AddField` and `CreateModel` in a separate atomic migration.
+Concurrent operations need `atomic = False`. Everything else in a non-atomic migration must survive being run twice, so keep plain operations such as `AddField` and `CreateModel` in a separate atomic migration. A `RemoveConstraint` can stay if written as `RemoveConstraintIfExists` (same arguments), which does nothing once the constraint is gone. Do not reach for `SeparateDatabaseAndState` with a hand-written `DROP CONSTRAINT IF EXISTS` for this.
+
+### E107: foreign key drops that can deadlock
+
+Dropping a foreign key constraint locks the referenced table too (`ACCESS EXCLUSIVE`, to remove its triggers), and a transaction keeps every lock until it commits. Two foreign key drops, or one beside any other DDL, in one atomic migration can deadlock with requests that lock the same tables in the other order, and a retry of the whole migration tends to meet them again. Outside a transaction each drop commits on its own, and a deadlock is retried.
+
+```python
+atomic = False
+
+dependencies = [("deferred_migrations", "0001_initial"), ("reporting", "0048_previous")]
+operations = [
+    RemoveConstraintIfExists(model_name="report", name="report_title_uniq"),
+    DeferredRemoveField(model_name="report", name="brewery"),
+    DeferredRemoveField(model_name="report", name="created_by"),
+    DeferredRemoveField(model_name="report", name="favourited_by"),
+    DeferredDeleteModel(name="Report"),
+]
+```
+
+`atomic = False` is only allowed when every operation passes E106. When the migration also holds something that cannot be re-run (an `AddField`, `CreateModel`, `RunPython` that is not idempotent), split it: put the removals that drop foreign keys, and anything after them that needs them (an operation on the removed field or model, a `DeferredDeleteModel` of a model they point at), in their own `atomic = False` migration, and leave the rest atomic. Changes to other fields, or to the model the foreign key points at, can stay, except a change to the uniqueness of a field a `to_field` points at (removing its constraint or its `unique_together`), which must come after the drop. Operations that run no SQL (an `AlterField` of only `help_text`, `choices` and the like, proxy or unmanaged models, `AlterModelOptions`) do not count as DDL for E107. Never suppress E107 to get a deploy through, and do not lower `lock_timeout` below `deadlock_timeout` instead.
 
 ## Never
 

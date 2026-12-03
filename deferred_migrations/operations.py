@@ -11,6 +11,7 @@ from django.db.migrations.operations import AddConstraint
 from django.db.migrations.operations import AddField
 from django.db.migrations.operations import AlterField
 from django.db.migrations.operations import DeleteModel
+from django.db.migrations.operations import RemoveConstraint
 from django.db.migrations.operations import RemoveField
 from django.db.migrations.operations import RenameModel
 from django.db.migrations.operations.base import Operation
@@ -39,6 +40,7 @@ from deferred_migrations.schema import FK_SUFFIX
 from deferred_migrations.schema import check_compatibility_view_allowed
 from deferred_migrations.schema import column_exists
 from deferred_migrations.schema import column_is_not_null
+from deferred_migrations.schema import constraint_exists
 from deferred_migrations.schema import create_compatibility_view
 from deferred_migrations.schema import drop_column_sql
 from deferred_migrations.schema import drop_foreign_keys
@@ -598,3 +600,41 @@ class AddFieldConcurrently(NotInTransactionMixin, AddField):
 
     def describe(self) -> str:
         return f"Add field {self.name} to {self.model_name} without blocking writes"
+
+
+# Mirrors BaseDatabaseSchemaEditor._create_unique_sql: a UniqueConstraint with a condition, include, opclasses or expressions is created as a unique index, any other as a table constraint.
+def stored_as(constraint: models.BaseConstraint) -> str:
+    if isinstance(constraint, models.UniqueConstraint):
+        return "unique_index" if constraint.condition or constraint.include or constraint.opclasses or constraint.expressions else "constraint"
+
+    if isinstance(constraint, models.CheckConstraint):
+        return "constraint"
+
+    return "either"
+
+
+# A non-atomic migration interrupted after the drop is re-run from its first operation, where a plain RemoveConstraint would fail on the constraint it already dropped.
+class RemoveConstraintIfExists(RemoveConstraint):
+    def database_forwards(self, app_label: str, schema_editor: BaseDatabaseSchemaEditor, from_state: ProjectState, to_state: ProjectState) -> None:
+        model = from_state.apps.get_model(app_label, self.model_name)
+
+        if not schema_editor.collect_sql and not self.exists(schema_editor, model, from_state, app_label):
+            return
+
+        super().database_forwards(app_label, schema_editor, from_state, to_state)
+
+    def database_backwards(self, app_label: str, schema_editor: BaseDatabaseSchemaEditor, from_state: ProjectState, to_state: ProjectState) -> None:
+        model = to_state.apps.get_model(app_label, self.model_name)
+
+        if not schema_editor.collect_sql and self.exists(schema_editor, model, to_state, app_label):
+            return
+
+        super().database_backwards(app_label, schema_editor, from_state, to_state)
+
+    # state is whichever side of the operation still has the constraint, so its kind says where Django keeps it.
+    def exists(self, schema_editor: BaseDatabaseSchemaEditor, model: type[models.Model], state: ProjectState, app_label: str) -> bool:
+        constraint = state.models[app_label, self.model_name_lower].get_constraint_by_name(self.name)
+        return constraint_exists(schema_editor, model._meta.db_table, self.name, stored_as=stored_as(constraint))
+
+    def describe(self) -> str:
+        return f"Remove constraint {self.name} from model {self.model_name} if it exists"

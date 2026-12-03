@@ -16,8 +16,10 @@ def has_own_table(model_state: ModelState) -> bool:
     if model_state.options.get("proxy") or model_state.options.get("managed") is False:
         return False
 
-    if swappable := model_state.options.get("swappable"):
-        return getattr(settings, swappable, None) in (None, f"{model_state.app_label}.{model_state.name}")
+    # The same test as Django's Options.swapped, which decides whether the model's operations run: an empty setting is not a swap, and the model name compares case-insensitively.
+    if (swappable := model_state.options.get("swappable")) and (swapped_for := getattr(settings, swappable, None)):
+        swapped_label, _, swapped_object = swapped_for.partition(".")
+        return bool(swapped_object) and "." not in swapped_object and f"{swapped_label}.{swapped_object.lower()}" == f"{model_state.app_label}.{model_state.name_lower}"
 
     return True
 
