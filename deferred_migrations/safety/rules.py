@@ -56,6 +56,7 @@ from deferred_migrations.safety.names import column_name
 from deferred_migrations.safety.names import has_own_table
 from deferred_migrations.safety.walker import MigrationContext
 from deferred_migrations.safety.walker import OperationContext
+from deferred_migrations.safety.walker import touched_model_keys
 
 QUEUE_DEPENDENCY = ("deferred_migrations", "0001_initial")
 RENAME_RECORD_DEPENDENCY = ("deferred_migrations", "0002_modelrename")
@@ -144,19 +145,21 @@ def changes_schema(operation: Operation, app_label: str, models_before: Mapping[
     if isinstance(operation, RunPython) and operation.code is RunPython.noop:
         return False
 
+    # Django skips every operation on a proxy, unmanaged or swapped-out model (allow_migrate_model), so one whose models all lack a table runs no SQL.
+    touched = [models_before.get(model_key) for model_key in touched_model_keys(app_label, operation)]
+
+    if touched and all(model_state is not None and not has_own_table(model_state) for model_state in touched):
+        return False
+
     if isinstance(operation, AlterField) and not isinstance(operation, SetNotNull):
         before = models_before.get((app_label, operation.model_name_lower))
         old = None if before is None else before.fields.get(operation.name)
         return old is None or field_changes_database(old, operation.field)
 
-    # A proxy, unmanaged or swapped-out model has no table, so creating or deleting one runs no SQL.
+    # A CreateModel's model is not in the state before it, so it is judged by its own options.
     if isinstance(operation, CreateModel):
         # A copy: ModelState adds `indexes` and `constraints` to the dict it is given, and this one is the operation's own, which makemigrations is about to write.
         return has_own_table(ModelState(app_label, operation.name, [], options=dict(operation.options)))
-
-    if isinstance(operation, DeleteModel):
-        before = models_before.get((app_label, operation.name_lower))
-        return before is None or has_own_table(before)
 
     return True
 

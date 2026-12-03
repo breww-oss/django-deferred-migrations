@@ -1198,3 +1198,18 @@ def test_has_own_table_decides_swapping_as_django_does(settings: Settings, setti
     settings.DM_TEST_SWAPPABLE_USER = setting
 
     assert has_own_table(ModelState("shop", "LegacyUser", [("id", models.BigAutoField(primary_key=True))], options={"swappable": "DM_TEST_SWAPPABLE_USER"})) is owns_table
+
+
+# Django skips every operation on a model without its own table (allow_migrate_model), so field and index changes there run no SQL beside the drop.
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param(migrations.AlterField("legacy", "code", models.CharField(max_length=40)), id="a wider column"),
+        pytest.param(migrations.AddField("legacy", "note", models.TextField(null=True)), id="a new column"),
+        pytest.param(migrations.AddIndex("legacy", models.Index(fields=["code"], name="legacy_code_idx")), id="a new index"),
+    ],
+)
+def test_e107_a_change_to_an_unmanaged_model_is_not_ddl(other: Operation) -> None:
+    unmanaged = migrations.CreateModel("Legacy", [("id", models.BigAutoField(primary_key=True)), ("code", models.CharField(max_length=20))], options={"managed": False})
+
+    assert e107_messages([unmanaged, DeferredRemoveField("report", "account"), other]) == []
