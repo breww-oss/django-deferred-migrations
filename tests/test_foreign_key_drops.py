@@ -35,6 +35,7 @@ from deferred_migrations.operations import DeferredRemoveField
 from deferred_migrations.operations import RemoveConstraintIfExists
 from deferred_migrations.operations import stored_as
 from deferred_migrations.runner import execute_row
+from deferred_migrations.safety.names import has_own_table
 from deferred_migrations.safety.rewrite import rewrite_migration_source
 from deferred_migrations.safety.rules import foreign_keys_dropped
 from deferred_migrations.safety.walker import check_graph
@@ -1179,3 +1180,21 @@ def test_e107_creating_a_swapped_out_model_is_not_ddl(settings: Settings, swappe
     created = migrations.CreateModel("LegacyUser", [("id", models.BigAutoField(primary_key=True))], options={"swappable": "DM_TEST_SWAPPABLE_USER"})
 
     assert len(e107_messages([created, DeferredRemoveField("report", "account")])) == expected
+
+
+# Mirrors Django's Options.swapped, which decides whether a model's operations run: the model name is compared case-insensitively, an empty setting means not swapped, and a malformed one means swapped.
+@pytest.mark.parametrize(
+    ("setting", "owns_table"),
+    [
+        pytest.param("shop.LegacyUser", True, id="the setting names this model"),
+        pytest.param("shop.legacyuser", True, id="the setting names this model in lower case"),
+        pytest.param("shop.User", False, id="swapped for another model"),
+        pytest.param("", True, id="an empty setting"),
+        pytest.param(None, True, id="no setting"),
+        pytest.param("not-a-model-label", False, id="a malformed setting"),
+    ],
+)
+def test_has_own_table_decides_swapping_as_django_does(settings: Settings, setting: str | None, owns_table: bool) -> None:
+    settings.DM_TEST_SWAPPABLE_USER = setting
+
+    assert has_own_table(ModelState("shop", "LegacyUser", [("id", models.BigAutoField(primary_key=True))], options={"swappable": "DM_TEST_SWAPPABLE_USER"})) is owns_table
