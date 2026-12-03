@@ -222,15 +222,30 @@ def test_remove_constraint_if_exists_rolls_back_and_tolerates_a_constraint_alrea
     assert constraint_names("dm_shop_order") >= set(NAMES)
 
 
-@pytest.mark.django_db
-def test_remove_constraint_if_exists_matches_removeconstraint_in_sqlmigrate(constrained_state: ProjectState) -> None:
+def collected_sql(operation: migrations.RemoveConstraint, direction: str, before: ProjectState, after: ProjectState) -> list[str]:
     with connection.schema_editor(collect_sql=True, atomic=False) as editor:
-        RemoveConstraintIfExists("order", "order_reference_uniq").database_forwards("dm_shop", editor, constrained_state, constrained_state.clone())
+        if direction == "forwards":
+            operation.database_forwards("dm_shop", editor, before, after)
+        else:
+            operation.database_backwards("dm_shop", editor, after, before)
 
-    with connection.schema_editor(collect_sql=True, atomic=False) as plain:
-        migrations.RemoveConstraint("order", "order_reference_uniq").database_forwards("dm_shop", plain, constrained_state, constrained_state.clone())
+    return editor.collected_sql
 
-    assert editor.collected_sql == plain.collected_sql
+
+# sqlmigrate prints the SQL whatever the database holds, so it is collected where the existence check would skip it: forwards once the constraint is gone, backwards while it is still there.
+@pytest.mark.parametrize("direction", ["forwards", "backwards"])
+@pytest.mark.django_db
+def test_remove_constraint_if_exists_matches_removeconstraint_in_sqlmigrate(constrained_state: ProjectState, direction: str) -> None:
+    after = constrained_state.clone()
+    migrations.RemoveConstraint("order", "order_reference_uniq").state_forwards("dm_shop", after)
+
+    if direction == "forwards":
+        apply_operations("dm_shop", constrained_state, [RemoveConstraintIfExists("order", "order_reference_uniq")], atomic=False, name="0003")
+
+    collected = collected_sql(RemoveConstraintIfExists("order", "order_reference_uniq"), direction, constrained_state, after)
+
+    assert collected
+    assert collected == collected_sql(migrations.RemoveConstraint("order", "order_reference_uniq"), direction, constrained_state, after)
 
 
 def test_remove_constraint_if_exists_is_written_with_its_import() -> None:
@@ -936,6 +951,7 @@ def test_rewrite_turns_off_atomic_however_it_is_written(atomic: str, expected: s
     [
         pytest.param("    atomic = True\n    atomic = True\n\n", id="assigned twice"),
         pytest.param("    atomic = settings.MIGRATIONS_ATOMIC\n\n", id="not a literal"),
+        pytest.param("    atomic = 1\n\n", id="not a boolean"),
     ],
 )
 def test_rewrite_refuses_an_atomic_setting_it_cannot_change(atomic: str) -> None:

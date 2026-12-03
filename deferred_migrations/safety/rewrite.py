@@ -103,7 +103,7 @@ def rewrite_migration_source(source: str, remove_field_count: int, delete_model_
             match = ATOMIC_LINE.match(lines[statement.lineno - 1]) if statement.lineno == statement.end_lineno else None
             value = statement.value
 
-            if match is None or not isinstance(value, ast.Constant) or value.value not in (True, False):
+            if match is None or not isinstance(value, ast.Constant) or type(value.value) is not bool:
                 return RewriteResult(source, False, ["The migration sets atomic in a form the rewriter cannot change; set atomic = False by hand."])
 
             if value.value is True:

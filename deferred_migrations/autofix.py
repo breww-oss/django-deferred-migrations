@@ -57,6 +57,7 @@ from deferred_migrations.safety.rules import foreign_key_drop_problem
 from deferred_migrations.safety.rules import foreign_keys_dropped
 from deferred_migrations.safety.rules import is_constant_default
 from deferred_migrations.safety.rules import is_safe_to_rerun
+from deferred_migrations.safety.rules import removed_model_name
 from deferred_migrations.safety.rules import required_queue_dependency
 from deferred_migrations.safety.walker import check_graph
 from deferred_migrations.safety.walker import touched_model_keys
@@ -215,8 +216,7 @@ def should_run_outside_transaction(app_label: str, operations: list[Operation], 
 
 
 def removed_model_state(state: ProjectState, app_label: str, operation: DeferredRemoveField | DeferredDeleteModel) -> ModelState | None:
-    name = operation.model_name_lower if isinstance(operation, DeferredRemoveField) else operation.name_lower
-    return state.models.get((app_label, name))
+    return state.models.get((app_label, removed_model_name(operation)))
 
 
 # A hand-written migration can name the target without its app ("Owner") or as "self", which Django resolves against the owning model.
@@ -240,9 +240,9 @@ class ForeignKeyDrop:
     operation: DeferredRemoveField | DeferredDeleteModel
     # Every model the removal's foreign keys point at.
     related: set[tuple[str, str]]
-    can_deadlock: bool
     # Every to_field target of the removal's foreign keys, as (app_label, model_name, field_name).
-    related_fields: set[tuple[str, str, str]] = field(default_factory=set)
+    related_fields: set[tuple[str, str, str]]
+    can_deadlock: bool
 
     @classmethod
     def of(cls, operation: DeferredRemoveField | DeferredDeleteModel, model_state: ModelState, can_deadlock: bool) -> "ForeignKeyDrop":
@@ -253,11 +253,11 @@ class ForeignKeyDrop:
 
         related = set().union(*(related_model_keys(model_state, removed) for removed in fields))
         related_fields = set().union(*(related_field_keys(model_state, removed) for removed in fields))
-        return cls(operation, related, can_deadlock, related_fields)
+        return cls(operation, related, related_fields, can_deadlock)
 
     @property
     def model_name_lower(self) -> str:
-        return self.operation.model_name_lower if isinstance(self.operation, DeferredRemoveField) else self.operation.name_lower
+        return removed_model_name(self.operation)
 
     def removes(self, field_names: set[str]) -> bool:
         return isinstance(self.operation, DeferredDeleteModel) or self.operation.name in field_names

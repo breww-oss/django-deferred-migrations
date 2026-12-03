@@ -96,6 +96,11 @@ def foreign_keys_on(field: Field) -> int:
     return 1 if isinstance(field, models.ForeignKey) and field.db_constraint else 0
 
 
+# The model a deferred removal takes something from: the field's model, or the deleted model itself.
+def removed_model_name(operation: DeferredRemoveField | DeferredDeleteModel) -> str:
+    return operation.model_name_lower if isinstance(operation, DeferredRemoveField) else operation.name_lower
+
+
 # The foreign key constraints a removal drops (a deferred one pre-deploy). Each drop takes an ACCESS EXCLUSIVE lock on the referenced table too, because the constraint's triggers live there.
 def foreign_keys_dropped(operation: Operation, model_state: ModelState | None) -> int:
     # A proxy, unmanaged or swapped-out model has no table, so the deferred operations issue no SQL for it.
@@ -124,10 +129,6 @@ def field_changes_database(old: Field, new: Field) -> bool:
     return (old_path, old_args, old_kwargs) != (new_path, new_args, new_kwargs)
 
 
-def has_no_table(options: dict[str, object]) -> bool:
-    return bool(options.get("proxy")) or options.get("managed", True) is False
-
-
 # Whether an operation issues SQL that takes a lock, judged against the model states as they are just before it runs.
 def changes_schema(operation: Operation, app_label: str, models_before: Mapping[ModelKey, ModelState]) -> bool:
     if isinstance(operation, SeparateDatabaseAndState):
@@ -148,12 +149,13 @@ def changes_schema(operation: Operation, app_label: str, models_before: Mapping[
         old = None if before is None else before.fields.get(operation.name)
         return old is None or field_changes_database(old, operation.field)
 
+    # A proxy, unmanaged or swapped-out model has no table, so creating or deleting one runs no SQL.
     if isinstance(operation, CreateModel):
-        return not has_no_table(operation.options)
+        return has_own_table(ModelState(app_label, operation.name, [], options=operation.options))
 
     if isinstance(operation, DeleteModel):
         before = models_before.get((app_label, operation.name_lower))
-        return before is None or not has_no_table(before.options)
+        return before is None or has_own_table(before)
 
     return True
 
@@ -601,9 +603,7 @@ def foreign_key_drop_rule(context: MigrationContext) -> list[Finding]:
         if not isinstance(operation, (DeferredRemoveField, DeferredDeleteModel)):
             continue
 
-        model_name = operation.model_name_lower if isinstance(operation, DeferredRemoveField) else operation.name_lower
-
-        if (problem := foreign_key_drop_problem(operation, step.models_before.get((app_label, model_name)), bool(ddl - {step.index}))) is None:
+        if (problem := foreign_key_drop_problem(operation, step.models_before.get((app_label, removed_model_name(operation))), bool(ddl - {step.index}))) is None:
             continue
 
         message = (
