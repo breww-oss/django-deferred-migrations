@@ -67,7 +67,7 @@ OPERATIONS: list[Callable[[], Operation]] = [
 ]
 
 
-# The README promises every operation does nothing on the database for an unmanaged model or one a router excludes, exactly as Django's own operations behave. That covers both directions.
+# The docs promise every operation does nothing on the database for an unmanaged model or one a router excludes, exactly as Django's own operations behave. That covers both directions.
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("exclusion", ["unmanaged", "router"])
 @pytest.mark.parametrize("make_operation", OPERATIONS, ids=lambda make: make().describe())

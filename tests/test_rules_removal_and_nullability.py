@@ -2,6 +2,7 @@ import pytest
 from django.db import connection
 from django.db import migrations
 from django.db import models
+from django.db.migrations.operations.base import Operation
 from django.db.models import Case
 from django.db.models import F
 from django.db.models import Q
@@ -12,7 +13,9 @@ from django.db.models.functions import Lower
 
 from deferred_migrations.operations import DeferredDeleteModel
 from deferred_migrations.operations import DeferredRemoveField
+from deferred_migrations.operations import DeferredRenameModel
 from deferred_migrations.operations import InstallColumnSync
+from deferred_migrations.operations import InstallNotNullFill
 from deferred_migrations.operations import SetNotNull
 from deferred_migrations.safety.walker import check_graph
 from tests.safety_graph import build_graph
@@ -177,3 +180,32 @@ def test_e014_can_be_suppressed_when_the_replacement_is_intentional(allowed: dic
     migration = make_migration("shop", "0002", [DeferredRemoveField("order", "note"), migrations.AddField("order", "memo", models.TextField(null=True))], [("shop", "0001_initial"), ("deferred_migrations", "0001_initial")], deploy_safety_allowed=allowed)
 
     assert [finding.rule_id for finding in check_graph(build_graph([*base(), migration]), lambda key: key == ("shop", "0002"), connection)] == expected
+
+
+# These record their position in the migration, so nested ones raise ImproperlyConfigured part-way through a deploy.
+@pytest.mark.parametrize(
+    "operation",
+    [
+        DeferredRemoveField("order", "note"),
+        DeferredDeleteModel("order"),
+        DeferredRenameModel("Order", "Purchase"),
+        InstallColumnSync("order", "price", "qty", "{from}", "{to}"),
+        InstallNotNullFill("order", "note", "''"),
+    ],
+    ids=lambda operation: type(operation).__name__,
+)
+@pytest.mark.parametrize("depth", [1, 2])
+def test_e015_flags_a_queueing_operation_nested_in_separate_database_and_state(operation: Operation, depth: int) -> None:
+    for _ in range(depth):
+        operation = migrations.SeparateDatabaseAndState(database_operations=[operation])
+
+    assert ids([operation]) == ["E015"]
+
+
+def test_e015_allows_operations_that_run_nested_or_only_change_state() -> None:
+    assert ids([migrations.SeparateDatabaseAndState(state_operations=[DeferredRemoveField("order", "note")])]) == []
+    assert ids([migrations.SeparateDatabaseAndState(database_operations=[SetNotNull("order", "note", models.TextField())])], atomic=False) == []
+
+
+def test_e015_allows_a_nested_removal_on_a_model_with_no_table() -> None:
+    assert ids([migrations.SeparateDatabaseAndState(database_operations=[DeferredDeleteModel("viporder")])]) == []

@@ -30,8 +30,8 @@ After fixing findings, re-run the suite and report the count.
 
 ## Sources for the "don't re-flag" list
 
-- README "Limitations and FAQ": documented limitations are accepted decisions, not findings.
-- README "Equivalence with Django's own migrations": column order and statement timing are
+- `docs/how-it-works/limitations.md`: documented limitations are accepted decisions, not findings.
+- `docs/how-it-works/equivalence.md`: column order and statement timing are
   deliberately not compared.
 - CHANGELOG.md and the version in pyproject.toml are written by python-semantic-release; never
   flag them as missing a hand edit.
@@ -45,7 +45,7 @@ After fixing findings, re-run the suite and report the count.
 | C: Logic & bugs | never |
 | D: Django & PostgreSQL version compatibility | no production code changed |
 | E: Test quality & effectiveness | no test file and no production code path changed |
-| F: Docs & public contract | no README, public operation, command, setting, check-ID, safety-check behaviour or shipped-skill change |
+| F: Docs & public contract | no README, `docs/`, docstring, public operation, command, setting, check-ID, safety-check behaviour or shipped-skill change |
 | G: Slop, simplification & house style | a one-or-two-line fix |
 
 Every lens must be told: read surrounding and sibling code freely (`deferred_migrations/` is small,
@@ -135,17 +135,19 @@ re-run after an interruption, for an unmanaged or router-excluded model, and thr
 (`collect_sql`). Where one is missing, propose it. Where the right check is a mutation (break the
 code, and this test must fail), say which.
 
-**Agent F: Docs & public contract.** README.md is the product's only documentation and makes
-specific claims. For every change, is each affected claim still true? This covers:
+**Agent F: Docs & public contract.** The product's documentation is `docs/` (published as a
+site), the docstrings its API reference is built from, and a short README. They make specific
+claims. For every change, is each affected claim still true? This covers:
 - operation behaviour and the rule order for relaxing a column;
 - lock levels;
 - the check IDs (E0xx/E1xx/W0xx) and their anchors;
 - command flags and settings;
 - the version support table;
-- the Equivalence section.
+- the equivalence page;
+- the README's table of checks, whose anchors released versions link to.
 
 Also flag:
-- a new public operation, command, setting or check with no README entry;
+- a new public operation, command, setting or check with no entry in `docs/reference/`;
 - a changed signature or deconstruct() output, which would break already-written migrations;
 - anything that changes what existing users' applied migrations do on re-run or reversal;
 - `deferred_migrations/skills/fixing-deploy-safety/SKILL.md`, which is shipped to users' AI

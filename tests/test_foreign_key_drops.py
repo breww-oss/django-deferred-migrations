@@ -1213,3 +1213,37 @@ def test_e107_a_change_to_an_unmanaged_model_is_not_ddl(other: Operation) -> Non
     unmanaged = migrations.CreateModel("Legacy", [("id", models.BigAutoField(primary_key=True)), ("code", models.CharField(max_length=20))], options={"managed": False})
 
     assert e107_messages([unmanaged, DeferredRemoveField("report", "account"), other]) == []
+
+
+@pytest.mark.django_db
+def test_fix_deploy_safety_accepts_the_start_of_a_migration_name(generated_app: GeneratedMigrations) -> None:
+    path = write_hand_migration(generated_app, "0002_hand_written", """        migrations.RemoveField(model_name="widget", name="note"),""")
+    stdout = StringIO()
+
+    call_command("fix_deploy_safety", TEST_APP, "0002", stdout=stdout)
+
+    assert f"Fixed {TEST_APP}.0002_hand_written" in stdout.getvalue()
+    assert "DeferredRemoveField" in path.read_text()
+
+
+@pytest.mark.django_db
+def test_fix_deploy_safety_refuses_an_app_or_migration_it_cannot_find(generated_app: GeneratedMigrations) -> None:
+    write_hand_migration(generated_app, "0002_hand_written", """        migrations.RemoveField(model_name="widget", name="note"),""")
+
+    with pytest.raises(CommandError, match="No installed app with label"):
+        call_command("fix_deploy_safety", "no_such_app", stdout=StringIO())
+
+    with pytest.raises(CommandError, match="Cannot find a migration matching '0009'"):
+        call_command("fix_deploy_safety", TEST_APP, "0009", stdout=StringIO())
+
+    with pytest.raises(CommandError, match="More than one migration matches '000'"):
+        call_command("fix_deploy_safety", TEST_APP, "000", stdout=StringIO())
+
+
+@pytest.mark.django_db
+def test_fix_deploy_safety_says_when_there_is_nothing_to_fix(generated_app: GeneratedMigrations) -> None:
+    stdout = StringIO()
+
+    call_command("fix_deploy_safety", TEST_APP, stdout=stdout)
+
+    assert stdout.getvalue() == "Nothing to fix.\n"

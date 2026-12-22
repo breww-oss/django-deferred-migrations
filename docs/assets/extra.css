@@ -1,0 +1,27 @@
+/* The logo's green and amber. */
+[data-md-color-scheme="default"][data-md-color-primary] {
+  --md-primary-fg-color: #1b4332;
+  --md-primary-bg-color: #ffffff;
+  --md-typeset-a-color: #1b6b4a;
+  --md-accent-fg-color: #a85f12;
+}
+
+[data-md-color-scheme="slate"][data-md-color-primary] {
+  --md-primary-fg-color: #7cc9a2;
+  --md-primary-bg-color: #0f1f18;
+  --md-typeset-a-color: #7cc9a2;
+  --md-accent-fg-color: #e3963e;
+}
+
+/* Let long names wrap on narrow screens instead of being cut off. */
+.md-typeset :is(h1, h2, h3, p, li) > code,
+.md-typeset :is(h1, h2, h3, p, li) > a > code,
+.md-typeset .doc-heading {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+/* Keep option names and command flags in one piece. */
+.md-typeset :is(td, th) code {
+  white-space: nowrap;
+}

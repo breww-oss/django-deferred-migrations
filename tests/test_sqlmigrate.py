@@ -30,7 +30,7 @@ def row_state() -> ProjectState:
     return state
 
 
-# The README promises every operation's SQL goes through the schema editor, so sqlmigrate shows it. Each expected fragment is a statement the operation runs for real.
+# The docs promise every operation's SQL goes through the schema editor, so sqlmigrate shows it. Each expected fragment is a statement the operation runs for real.
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize(
     ("make_operation", "expected"),
