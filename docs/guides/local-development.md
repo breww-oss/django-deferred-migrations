@@ -33,7 +33,7 @@ DEFERRED_MIGRATIONS_ALLOW_COMMAND_LINE_MIGRATE = True
 python manage.py migrate sales 0001
 ```
 
-If the drop is still queued, reversing a removal restores the column's `NOT NULL`, default and foreign key, and takes the drop off the queue. The data is untouched. If the drop has run, the column comes back empty, as it does with Django's `RemoveField`.
+If the drop is still queued, reversing a removal restores the column's `NOT NULL`, default and foreign key, and takes the drop off the queue. The data is untouched. It [fails if new rows have NULL in the column](removing.md#if-you-reverse-it), until you fix them. If the drop has run, the column comes back empty, as it does with Django's `RemoveField`.
 
 With the setting on, a plain `migrate` leaves drops queued. Use `migrate_full` for everyday work.
 
@@ -111,6 +111,7 @@ class AmountPenceTests(TransactionTestCase):
         # Post-deploy: run the drops.
         result = run_deferred_operations()
         self.assertIsNone(result.failed)
+        self.assertEqual(run_sql("SELECT 1 FROM information_schema.columns WHERE table_name = 'sales_invoice' AND column_name = 'amount'"), [])
         self.assertEqual(run_sql("SELECT sum(amount_pence) FROM sales_invoice"), [(375,)])
 ```
 

@@ -78,7 +78,7 @@ You can choose any name. Django finds the constraint by looking in the database,
 
 ## Add a foreign key constraint to an existing field
 
-Use this when a `ForeignKey` had `db_constraint=False`, or when a large table's foreign key changes in a way that recreates its constraint:
+Use this when a `ForeignKey` had `db_constraint=False`. It only adds the constraint, so keep the field's other options, such as `null`, as they are:
 
 ```python
 atomic = False
@@ -118,8 +118,27 @@ operations = [
 
 `NOT VALID` adds the constraint without checking existing rows, and `VALIDATE CONSTRAINT` then checks them while writes carry on. The `IF NOT EXISTS` test is there because an interrupted non-atomic migration runs again from the start, and adding the same constraint twice is an error. Validating twice is fine.
 
-!!! note "Altering a foreign key isn't flagged"
-    Django drops and recreates the constraint when an `AlterField` changes a foreign key's column, for example to make it nullable. That checks every row while holding a lock, and no rule reports it. On a large table, write the change by hand in the same way.
+## Make a foreign key nullable
+
+When an `AlterField` changes a foreign key's column, Django drops the constraint and adds it again. That checks every row while holding a lock, and no rule reports it. On a large table, change only the column and leave the constraint alone:
+
+```python
+operations = [
+    migrations.SeparateDatabaseAndState(
+        state_operations=[
+            migrations.AlterField("invoice", "store", models.ForeignKey("shop.Store", models.SET_NULL, null=True)),
+        ],
+        database_operations=[
+            migrations.RunSQL(
+                "ALTER TABLE sales_invoice ALTER COLUMN store_id DROP NOT NULL",
+                reverse_sql="ALTER TABLE sales_invoice ALTER COLUMN store_id SET NOT NULL",
+            ),
+        ],
+    ),
+]
+```
+
+Reversing it checks every row under a lock, and fails while any row has NULL in the column.
 
 ## Other changes to an existing field
 

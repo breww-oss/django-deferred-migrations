@@ -166,7 +166,7 @@ atomic = False
 operations = [AddFieldConcurrently("invoice", "store", models.ForeignKey("shop.Store", models.SET_NULL, null=True))]
 ```
 
-E102 on an `AlterField` names what it adds, each with its own fix: `unique=True` or a foreign key constraint on a field that already exists needs `SeparateDatabaseAndState`, with the `AlterField` in `state_operations` and the concurrent build in `database_operations` (see `https://breww-oss.github.io/django-deferred-migrations/guides/indexes-constraints/#make-an-existing-field-unique`); a plain `db_index` uses `AddIndexConcurrently`; an indexed string column changed to `text` rebuilds its index, so suppress it with table-size evidence or build the replacement index concurrently.
+E102 on an `AlterField` names what it adds, each with its own fix: `unique=True` or a foreign key constraint on a field that already exists needs `SeparateDatabaseAndState`, with the `AlterField` in `state_operations` and the concurrent build in `database_operations` (see `https://breww-oss.github.io/django-deferred-migrations/guides/indexes-constraints/#make-an-existing-field-unique` for `unique=True`, and `https://breww-oss.github.io/django-deferred-migrations/guides/indexes-constraints/#add-a-foreign-key-constraint-to-an-existing-field` for a foreign key); a plain `db_index` uses `AddIndexConcurrently`; an indexed string column changed to `text` rebuilds its index, so suppress it with table-size evidence or build the replacement index concurrently.
 
 ### E103: constraints
 

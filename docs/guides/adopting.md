@@ -8,6 +8,9 @@ Your existing migrations were written without the checks, and most have already 
 python manage.py deferred_migrations_baseline
 ```
 
+!!! warning "Deploy pending migrations first"
+    The baseline also hides migrations that are written but not yet applied everywhere, and `migrate_pre_deploy` won't check them either. Create it when every environment is up to date. Otherwise, edit the file to name the last migration that has been applied everywhere.
+
 This writes `migrations/deferred_migrations_baseline.txt` in each of your apps, naming its latest migration. Commit the files, then add `check_deploy_safety` to CI. Only migrations written from now on are checked.
 
 Change your deploy at the same time. Once the package is installed, `migrate` is [refused at the command line](deploying.md#plain-migrate), so a deploy script that still uses it will fail.
@@ -34,7 +37,7 @@ python manage.py deferred_migrations_baseline --app sales --overwrite
 Check that the output mentions the app. A label that doesn't exist writes nothing, prints nothing and exits 0.
 
 !!! warning
-    A new baseline also hides unsafe migrations that haven't been deployed yet. Run `check_deploy_safety` before you use `--overwrite`.
+    Moving a baseline hides unsafe migrations that haven't been deployed yet. Run `check_deploy_safety` before you use `--overwrite`.
 
 `migrate_pre_deploy` only checks migrations that haven't been applied, so a new rule never stops a deploy because of an old migration.
 

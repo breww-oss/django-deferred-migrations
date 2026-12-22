@@ -67,7 +67,7 @@ python manage.py fix_deploy_safety
 python manage.py check_deploy_safety
 ```
 
-`fix_deploy_safety` edits migration files that haven't been applied to your database. It:
+`fix_deploy_safety` edits migration files that haven't been applied to your database. It leaves alone any that your [baseline](adopting.md#baselines) covers. It:
 
 - changes `migrations.RemoveField(` and `migrations.DeleteModel(` to the deferred operations;
 - adds the import and the dependency;

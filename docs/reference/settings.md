@@ -31,7 +31,7 @@ Whether `makemigrations` [makes new migrations safe](../guides/generating-migrat
 
 ### `DEFERRED_MIGRATIONS_DDL_LOCK_TIMEOUT`
 
-How long a schema change or a backfill batch waits for a lock before it gives up and retries. Any value PostgreSQL accepts for `lock_timeout`, such as `"500ms"`.
+How long a schema change or a backfill batch waits for a lock before it gives up and retries. Any value PostgreSQL accepts for `lock_timeout`, such as `"500ms"`. Concurrent index builds don't use it, because they wait without blocking other queries.
 
 While a schema change waits, other queries on the table can queue behind it, so this is roughly the longest pause your users could notice. Keep it above PostgreSQL's `deadlock_timeout`, which is 1 second by default.
 

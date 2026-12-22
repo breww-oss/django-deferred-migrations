@@ -6,7 +6,7 @@
 sales.0220_remove_invoice_legacy_ref[0] deferred_migrations.E001: RemoveField('invoice', 'legacy_ref') drops the column while old code still reads it. Use DeferredRemoveField with the same arguments. (see https://breww-oss.github.io/django-deferred-migrations/reference/checks/#e001)
 ```
 
-It exits 1 if it finds anything. `migrate_pre_deploy` runs the same checks on the migrations it is about to apply, and stops before changing the database.
+It exits 1 if it finds anything. `migrate_pre_deploy` runs the same checks on the migrations it is about to apply, and stops before applying any of them. The package's own migrations are applied first, so its tables may be created even if the check fails.
 
 You can [suppress a rule](../guides/adopting.md#suppressions) for one migration, or [move the baseline](../guides/adopting.md#baselines) past old ones.
 
