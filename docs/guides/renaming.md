@@ -96,12 +96,9 @@ Two cases do change names, and are reported as [E005](../reference/checks.md#e00
 
 ### Rename only the Python class
 
-To keep the table's name and change nothing in the database, make the change in two `makemigrations` runs:
+To keep the table's name and change nothing in the database, rename the class and set `Meta.db_table` to the current table name. Then run `makemigrations`. It writes the `AlterModelTable` before the `RenameModel`, so the table never changes its name.
 
-1. Set `Meta.db_table` to the current table name, and run `makemigrations`.
-2. Rename the class, and run `makemigrations` again.
-
-Both migrations can ship together. In a single run, Django renames the table and then renames it back, which is reported as E005.
+*Changed in 1.1.1:* before that, a single run renamed the table and then renamed it back, which E005 reported. Set `Meta.db_table` in one `makemigrations` run, and rename the class in a second.
 
 A hand-written `DeferredRenameModel` on an ineligible model is reported as [E012](../reference/checks.md#e012) and refuses to run.
 

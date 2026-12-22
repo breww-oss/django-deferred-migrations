@@ -17,6 +17,7 @@ from django.db.migrations.operations import AddIndex
 from django.db.migrations.operations import AlterConstraint
 from django.db.migrations.operations import AlterField
 from django.db.migrations.operations import AlterIndexTogether
+from django.db.migrations.operations import AlterModelTable
 from django.db.migrations.operations import AlterUniqueTogether
 from django.db.migrations.operations import DeleteModel
 from django.db.migrations.operations import RemoveConstraint
@@ -52,6 +53,7 @@ from deferred_migrations.operations import SetNotNull
 from deferred_migrations.safety.baselines import is_first_party
 from deferred_migrations.safety.baselines import read_baseline
 from deferred_migrations.safety.findings import Finding
+from deferred_migrations.safety.names import table_name
 from deferred_migrations.safety.rules import changes_schema
 from deferred_migrations.safety.rules import foreign_key_drop_problem
 from deferred_migrations.safety.rules import foreign_keys_dropped
@@ -521,6 +523,9 @@ class AutoFixer:
                     if state.models[(app_label, operation.old_name_lower)].options.get("db_table"):
                         continue
 
+                    if self.pin_table_first(app_label, migration, index, operation, state):
+                        continue
+
                     if (problem := model_rename_problem(state, app_label, operation.old_name)) is not None:
                         self.report.notes.append(f"{app_label}.{migration.name}: {operation.describe()} was left as a RenameModel, which check_deploy_safety reports as E005: {problem}")
                         continue
@@ -530,6 +535,24 @@ class AutoFixer:
 
                     migration.operations[index] = DeferredRenameModel(operation.old_name, operation.new_name)
                     self.record_change(app_label, migration, f"{operation.describe()} serves the old name through a view until after deploy")
+
+    # Setting Meta.db_table to the old name in the same run as the rename makes Django rename the table and then rename it back. Pinned first, the name never changes.
+    def pin_table_first(self, app_label: str, migration: Migration, index: int, operation: RenameModel, state: ProjectState) -> bool:
+        old_table = table_name(state.models[(app_label, operation.old_name_lower)], self.connection.ops.max_name_length())
+
+        for later_index in range(index + 1, len(migration.operations)):
+            later = migration.operations[later_index]
+
+            if type(later) is AlterModelTable and later.name_lower == operation.new_name_lower:
+                if later.table != old_table:
+                    return False
+
+                del migration.operations[later_index]
+                migration.operations.insert(index, AlterModelTable(operation.old_name, old_table))
+                self.record_change(app_label, migration, f"{operation.describe()} keeps the table name {old_table}")
+                return True
+
+        return False
 
     def defer_removals(self, findings: list[Finding]) -> None:
         for finding in findings:
