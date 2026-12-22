@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 DOCS = "https://breww-oss.github.io/django-deferred-migrations"
-RULE_IDS = frozenset({"E001", "E002", "E003", "E004", "E005", "E006", "E007", "E008", "E009", "E010", "E011", "E012", "E013", "E014", "E101", "E102", "E103", "E104", "E105", "E106", "E107"})
+RULE_IDS = frozenset({"E001", "E002", "E003", "E004", "E005", "E006", "E007", "E008", "E009", "E010", "E011", "E012", "E013", "E014", "E015", "E101", "E102", "E103", "E104", "E105", "E106", "E107"})
 
 
 @dataclass(frozen=True)

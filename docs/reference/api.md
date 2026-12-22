@@ -15,7 +15,7 @@ Import every operation from `deferred_migrations.operations`.
 | `AddIndexConcurrently`, `AddConstraintConcurrently`, `AddFieldConcurrently` | `atomic = False` | Yes |
 | `RemoveConstraintIfExists` | Either | Yes |
 
-The ones marked "No" record their place in the migration so they can queue a drop. Nested in another operation, they raise `ImproperlyConfigured` when the migration runs.
+The ones marked "No" record their place in the migration so they can queue a drop. Nested in another operation, they raise `ImproperlyConfigured` when the migration runs. [E015](checks.md#e015) reports it first.
 
 Like Django's own operations, they change nothing in the database for proxy, unmanaged and swapped-out models, or for models that a database router excludes. `sqlmigrate` shows their SQL, with a comment in place of anything that depends on the database's contents.
 

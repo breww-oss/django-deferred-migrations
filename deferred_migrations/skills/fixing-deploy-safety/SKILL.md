@@ -31,6 +31,7 @@ Migrations run before new code rolls out, and old code keeps running until the r
 | E012 | `DeferredRenameModel` on an ineligible model | Plain `RenameModel` with `Meta.db_table` kept, or an explicit `through` model |
 | E013 | Column type change on a model renamed earlier in the same run | Ship the type change in the next deploy |
 | E014 | Removal plus an identically-defined addition (a rename that loses data) | Regenerate interactively and answer yes to the rename; suppress only if the two are unrelated |
+| E015 | A deferred operation inside `SeparateDatabaseAndState` | Move it to the top level of the migration |
 | E101 | `AddIndex` on an existing table | `AddIndexConcurrently` in an `atomic = False` migration (`makemigrations` writes it) |
 | E102 | Field add/alter that builds an index or FK constraint | `AddFieldConcurrently` for a new field (`makemigrations` writes it); `AlterField` variants: see below |
 | E103 | Constraint or unique/index together on an existing table | `AddConstraintConcurrently` (`makemigrations` writes it) |
@@ -88,14 +89,14 @@ operations = [
 
 ### E005: rename a field or model
 
-An E005 on a `RenameField` or `RenameModel` that is already written is not fixed by re-running `makemigrations`, which only transforms migrations it generates in that run. Delete the migration (it must not have been applied anywhere) and regenerate it with an interactive `makemigrations`, answering yes to the rename question. If the output says the rename was left as a `RenameField` or `RenameModel`, it is ineligible for the reason given; then keep the old name with `db_column` / `db_table` as below.
+An E005 on a `RenameField` or `RenameModel` that is already written is not fixed by re-running `makemigrations`, which only transforms migrations it generates in that run. Delete the migration (it must not have been applied anywhere) and regenerate it with an interactive `makemigrations`, answering yes to the rename question. If the output says the rename was left as a `RenameField` or `RenameModel`, it is ineligible for the reason given; then follow the advice in the E005 message, using the examples below.
 
 ```python
 migrations.AlterField("customer", "name", models.CharField(max_length=50, db_column="name"))
 migrations.RenameField("customer", "name", "full_name")
 ```
 
-For a model, set `Meta.db_table` to the old table name before `RenameModel`. If any auto-created many-to-many table points at the model, convert it to an explicit `through` model first, or don't rename.
+For a model, set `Meta.db_table` to the old table name, with the `AlterModelTable` before the `RenameModel`; `makemigrations` writes them in that order. That does not help in two cases. If the model is on either side of an auto-created many-to-many table, convert it to an explicit `through` model first, or don't rename. If it is a multi-table inheritance parent, the child's `<parent>_ptr` column is renamed too, so don't rename it.
 
 ### E006: change a column's type
 
@@ -151,6 +152,10 @@ PostgreSQL refuses to change the type of a column a view depends on, so an `Alte
 ### E014: a rename that will lose data
 
 A migration that removes a field and adds a differently named field with the same definition, or deletes a model and creates a differently named one with the same fields, is a rename written as a removal plus an addition: the new column or table starts empty. Delete the unapplied migration and regenerate it with an interactive `makemigrations`, answering yes to the rename question. Only when the two really are unrelated, suppress it with `deploy_safety_allowed = {"E014": "<why the old data is not needed>"}`.
+
+### E015: a deferred operation inside SeparateDatabaseAndState
+
+`DeferredRemoveField`, `DeferredDeleteModel`, `DeferredRenameModel`, `InstallColumnSync` and `InstallNotNullFill` queue a drop under their position in the migration, so nested in `database_operations` they raise `ImproperlyConfigured` when the migration runs. Move the operation to the top level of the migration, and remove any counterpart from `state_operations`, because at the top level it changes the state itself. Do not suppress this.
 
 ### E101 / E102: indexes
 

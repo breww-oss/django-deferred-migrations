@@ -24,6 +24,7 @@ def base() -> list[Migration]:
                 migrations.CreateModel("Fixed", [("id", models.BigAutoField(primary_key=True))], options={"db_table": "shop_fixed"}),
                 migrations.CreateModel("Tagged", [("id", models.BigAutoField(primary_key=True)), ("gadgets", models.ManyToManyField("shop.Gadget"))]),
                 migrations.CreateModel("Plain", [("id", models.BigAutoField(primary_key=True)), ("fee", models.IntegerField()), ("fee_pence", models.BigIntegerField(null=True))]),
+                migrations.CreateModel("Special", [("plain_ptr", models.OneToOneField("shop.Plain", models.CASCADE, auto_created=True, parent_link=True, primary_key=True, serialize=False))], bases=("shop.plain",)),
             ],
         ),
     ]
@@ -93,3 +94,29 @@ def test_a_sync_install_follows_its_model_through_a_rename() -> None:
     backfill = shop("0004", [BackfillColumnSync("simple", from_field="fee", to_field="fee_pence", forwards_sql="{from}::bigint")], [("shop", "0003")], atomic=False)
 
     assert ids(install, renamed, backfill) == []
+
+
+def e005_message(operation: Operation) -> str:
+    graph = build_graph([*base(), shop("0002", [operation])])
+    [finding] = check_graph(graph, lambda key: key == ("shop", "0002"), connection)
+    assert finding.rule_id == "E005"
+    return finding.message
+
+
+def test_e005_advice_only_suggests_what_works_for_that_rename() -> None:
+    plain = e005_message(migrations.RenameModel("Plain", "Simple"))
+    assert "interactive makemigrations" in plain
+    assert "Meta.db_table" in plain
+
+    # The through table's columns come from the model's name, whatever its table is called.
+    many_to_many = e005_message(migrations.RenameModel("Gadget", "Gizmo"))
+    assert "explicit through model" in many_to_many
+    assert "Meta.db_table does not help" in many_to_many
+
+    parent_link = e005_message(migrations.RenameField("special", "plain_ptr", "simple_ptr"))
+    assert "Keep the parent model's name" in parent_link
+    assert "db_table" not in parent_link
+
+    assert "db_table on the ManyToManyField" in e005_message(migrations.RenameField("tagged", "gadgets", "things"))
+    assert "db_column" in e005_message(migrations.RenameField("plain", "fee", "price"))
+    assert "Keep the old name" in e005_message(migrations.AlterModelTable("plain", "simple"))

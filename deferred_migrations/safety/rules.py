@@ -63,6 +63,8 @@ QUEUE_DEPENDENCY = ("deferred_migrations", "0001_initial")
 RENAME_RECORD_DEPENDENCY = ("deferred_migrations", "0002_modelrename")
 # AddFieldConcurrently reads the queue to refuse a column whose drop is still pending.
 QUEUE_OPERATIONS = (DeferredRemoveField, DeferredDeleteModel, DeferredRenameModel, InstallColumnSync, InstallNotNullFill, BackfillColumnSync, BackfillNotNull, AddFieldConcurrently)
+# These queue a statement under their position in the migration, which operation_key can only find for a top-level operation.
+TOP_LEVEL_OPERATIONS = (DeferredRemoveField, DeferredDeleteModel, DeferredRenameModel, InstallColumnSync, InstallNotNullFill)
 
 CONCURRENT_OPERATIONS = (DjangoAddIndexConcurrently, RemoveIndexConcurrently, AddFieldConcurrently, AddConstraintConcurrently)
 # Django's own AddIndexConcurrently is left out: it fails on a re-run once its index exists.
@@ -246,6 +248,29 @@ def nested_advice(context: OperationContext) -> str:
     return ""
 
 
+def nested_queueing_operation_rule(context: OperationContext) -> list[Finding]:
+    operation = context.operation
+
+    if not context.nested or not isinstance(operation, TOP_LEVEL_OPERATIONS):
+        return []
+
+    if isinstance(operation, DeferredRenameModel):
+        name = operation.old_name
+    elif isinstance(operation, DeferredDeleteModel):
+        name = operation.name
+    else:
+        name = operation.model_name
+
+    key = (context.app_label, name.lower())
+    model_state = context.before_models.get(key) or context.state_after.models.get(key)
+
+    # The operation does nothing for a model without a table, so it never looks for its position.
+    if model_state is not None and not has_own_table(model_state):
+        return []
+
+    return [context.finding("E015", f"{operation.describe()}: {operation.__class__.__name__} is inside SeparateDatabaseAndState, where it raises ImproperlyConfigured when the migration runs. Move it out of the wrapper, to the top level of the migration.")]
+
+
 def readd_keeps_the_column_readable(context: OperationContext, removed: Field, added: Field) -> bool:
     # A generated column is computed by PostgreSQL and never written by old code, and re-typing one is the point of the RemoveField + AddField recipe.
     if isinstance(removed, GeneratedField) and isinstance(added, GeneratedField):
@@ -410,6 +435,30 @@ def creates_index(field: Field) -> bool:
     return bool(field.db_index or field.unique) or (isinstance(field, models.ForeignKey) and field.db_constraint)
 
 
+# Only names a fix that works: db_table cannot keep a name that Django derives from the model's own name.
+def rename_advice(context: OperationContext, kinds: set[str]) -> str:
+    operation = context.operation
+
+    if isinstance(operation, RenameModel):
+        if "m2m_column" in kinds:
+            return "The columns of an automatic many-to-many table are named after the model, so Meta.db_table does not help. Convert the many-to-many field to an explicit through model first, or keep the model's name."
+
+        return "Regenerate it with an interactive makemigrations so the rename is made deploy-safe automatically, or keep the old table name by setting Meta.db_table before the rename."
+
+    if isinstance(operation, RenameField):
+        field = context.state_after.models[model_key(context)].fields[operation.new_name]
+
+        if isinstance(field, models.ManyToManyField):
+            return "Keep the old table name by setting db_table on the ManyToManyField before the rename."
+
+        if isinstance(field, models.OneToOneField) and field.remote_field.parent_link:
+            return "This column links a child model to its parent and is named after the parent, and there is no deploy-safe way to rename it. Keep the parent model's name."
+
+        return "Regenerate it with an interactive makemigrations so the rename is made deploy-safe automatically; for an indexed, unique or foreign-key field, keep the old column name with db_column."
+
+    return "Keep the old name with db_column or db_table."
+
+
 def rename_rule(context: OperationContext) -> list[Finding]:
     operation = context.operation
 
@@ -429,20 +478,21 @@ def rename_rule(context: OperationContext) -> list[Finding]:
 
         return key
 
-    changed = [(before_value, context.names_after[remap(key)]) for key, before_value in context.names_before.items() if remap(key) in context.names_after and context.names_after[remap(key)] != before_value]
+    changed = [(key.kind, before_value, context.names_after[remap(key)]) for key, before_value in context.names_before.items() if remap(key) in context.names_after and context.names_after[remap(key)] != before_value]
 
     if not changed:
         return []
 
-    details = ", ".join(f"{old} -> {new}" for old, new in changed)
-    advice = "Regenerate it with an interactive makemigrations so the rename is made deploy-safe automatically; for an indexed, unique or foreign-key field, or a model in an auto-created many-to-many table, keep the old names with db_column / db_table."
+    details = ", ".join(f"{old} -> {new}" for _kind, old, new in changed)
+    advice = rename_advice(context, {kind for kind, _old, _new in changed})
     return [context.finding("E005", f"This operation renames physical names old code still uses ({details}). {advice}")]
 
 
 def deferred_rename_model_rule(context: OperationContext) -> list[Finding]:
     operation = context.operation
 
-    if not isinstance(operation, DeferredRenameModel):
+    # A nested one cannot run whatever its model is, which is E015.
+    if not isinstance(operation, DeferredRenameModel) or context.nested:
         return []
 
     if (problem := model_rename_problem(context.state_after, context.app_label, operation.new_name)) is None:
@@ -676,6 +726,7 @@ def rename_written_as_removal_rule(context: OperationContext) -> list[Finding]:
 OPERATION_RULES: list[Callable[[OperationContext], list[Finding]]] = [
     remove_field_rule,
     delete_model_rule,
+    nested_queueing_operation_rule,
     not_null_add_rule,
     not_null_alter_rule,
     generated_dependency_rule,

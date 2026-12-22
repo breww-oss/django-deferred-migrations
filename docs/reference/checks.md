@@ -30,6 +30,7 @@ E0xx rules protect old code. E1xx rules are about locks and safe re-runs. The la
 | [E012](#e012) | `DeferredRenameModel` on an ineligible model | | |
 | [E013](#e013) | A type change on a model renamed in the same deploy | | |
 | [E014](#e014) | A rename written as a removal and an addition | | |
+| [E015](#e015) | A deferred operation inside `SeparateDatabaseAndState` | | |
 | [E101](#e101) | `AddIndex` on an existing table | Yes | |
 | [E102](#e102) | A field change that builds an index or constraint | `AddField` only | |
 | [E103](#e103) | A constraint added to an existing table | `AddConstraint` only | |
@@ -91,7 +92,7 @@ A rename inside `SeparateDatabaseAndState` isn't detected.
 
 **Why:** old code uses the old name.
 
-**Fix:** if the migration hasn't been applied anywhere, delete it and run `makemigrations` interactively. If the rename isn't eligible, keep the old name with `db_column` or `db_table`. See [Renaming fields and models](../guides/renaming.md).
+**Fix:** if the migration hasn't been applied anywhere, delete it and run `makemigrations` interactively. If the rename isn't eligible, the message says how to keep the old name, or that you can't. See [Renaming fields and models](../guides/renaming.md).
 
 ### E006: column type changed { #e006 }
 
@@ -182,6 +183,16 @@ Only `migrate_pre_deploy` and `check_deploy_safety --unapplied-only` report it, 
 
 **Fix:** if the migration hasn't been applied anywhere, delete it, run `makemigrations` interactively and answer yes. If the two really are unrelated, [suppress it](../guides/adopting.md#suppressions) and say so.
 
+### E015: deferred operation in the wrong place { #e015 }
+
+**Reports** `DeferredRemoveField`, `DeferredDeleteModel`, `DeferredRenameModel`, `InstallColumnSync` or `InstallNotNullFill` in the `database_operations` of a `SeparateDatabaseAndState`.
+
+**Why:** these queue a drop under their position in the migration. Nested, they raise `ImproperlyConfigured` when the migration runs, so the deploy fails.
+
+**Fix:** move the operation to the top level of the migration, and remove any counterpart from `state_operations`. At the top level it changes the state itself.
+
+*New in 1.1.1.* Before that, the check passed and `migrate_pre_deploy` failed.
+
 ## Rules about locks and re-runs
 
 ### E101: index blocks writes { #e101 }
@@ -265,9 +276,8 @@ Operations that run no SQL don't count, such as an `AlterField` that only change
 ## What isn't checked
 
 - The contents of `RunSQL` and `RunPython`.
-- Operations nested in `SeparateDatabaseAndState` that [must be at the top level](api.md#where-each-operation-can-go). The check passes, and `migrate_pre_deploy` then fails with `ImproperlyConfigured`.
 - Renames nested in `SeparateDatabaseAndState`.
-- An `AlterField` that makes Django [recreate a foreign key](../guides/indexes-constraints.md#add-a-foreign-key-constraint-to-an-existing-field).
+- An `AlterField` that makes Django [recreate a foreign key](../guides/indexes-constraints.md#make-a-foreign-key-nullable).
 - Whether [anything else in the database](../guides/removing.md#delete-a-model) depends on what you are dropping.
 
 ## System checks

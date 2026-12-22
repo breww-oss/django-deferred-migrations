@@ -105,11 +105,17 @@ def models_before(state: ProjectState, app_label: str, operation: Operation) -> 
 
 
 # Rules test the operation they are given, so a removal nested inside SeparateDatabaseAndState is invisible unless its database operations are checked too. State-only operations change no schema.
+# A wrapper inside a wrapper is replaced by its own database operations.
 def database_operations(operation: Operation) -> tuple[Operation, ...]:
-    if isinstance(operation, SeparateDatabaseAndState):
-        return tuple(operation.database_operations)
+    if not isinstance(operation, SeparateDatabaseAndState):
+        return ()
 
-    return ()
+    flattened: list[Operation] = []
+
+    for nested in operation.database_operations:
+        flattened.extend(database_operations(nested) if isinstance(nested, SeparateDatabaseAndState) else [nested])
+
+    return tuple(flattened)
 
 
 def apply_suppressions(migration: Migration, findings: list[Finding]) -> list[Finding]:
