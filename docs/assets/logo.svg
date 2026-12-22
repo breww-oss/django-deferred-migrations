@@ -1,0 +1,8 @@
+<svg viewBox="110 24 120 120" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="django-deferred-migrations">
+  <rect x="110" y="24" width="120" height="120" rx="26" fill="#1B4332"/>
+  <text x="170" y="96" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="34" font-weight="600">
+    <tspan fill="#FAF7F0">00</tspan><tspan fill="#E3963E">0N</tspan>
+  </text>
+  <path d="M188 120 L204 120" stroke="#E3963E" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M198 112 L206 120 L198 128" stroke="#E3963E" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

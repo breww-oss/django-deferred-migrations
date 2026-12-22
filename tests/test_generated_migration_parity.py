@@ -234,7 +234,7 @@ class Migration(migrations.Migration):
 """
 
 
-# A step makemigrations cannot write: a recipe from the README, hand-written for each arm as (atomic, operations source) per migration.
+# A step makemigrations cannot write: a recipe from the docs, hand-written for each arm as (atomic, operations source) per migration.
 # The NOT NULL recipes rewrite existing rows (NULL becomes the fill value) and neither arm puts them back on reversal, so a rollback before post-deploy is compared against the unmigrated native database on schema alone.
 @dataclass
 class ByHand:
@@ -408,7 +408,7 @@ RESHAPE_SCORE = ByHand(
 )
 
 
-# The README's NOT NULL target: added nullable, filled by an identity sync from a NOT NULL source, then tightened with SetNotNull straight after the backfill, with no fill trigger.
+# The documented NOT NULL target: added nullable, filled by an identity sync from a NOT NULL source, then tightened with SetNotNull straight after the backfill, with no fill trigger.
 def reshape_count_not_null(**widget_fields: models.Field | None) -> ByHand:
     return ByHand(
         change_widget(count=None, count_big=models.BigIntegerField(), **widget_fields),

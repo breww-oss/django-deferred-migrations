@@ -85,6 +85,17 @@ def restore_through_tables(schema_editor: BaseDatabaseSchemaEditor, throughs: li
 
 
 class DeferredRemoveField(RemoveField):
+    """Remove a field now, and drop its column after the rollout.
+
+    Before the rollout it drops the column's foreign key constraint and lets inserts leave the column out.
+    A many-to-many field's automatic through table is handled in the same way.
+
+    :param model_name: The model to remove the field from.
+    :param name: The field to remove.
+    :param renamed_to: The field that replaces this one, if a trigger keeps the two in sync. Reversing the
+        migration then copies the data back from it.
+    """
+
     def __init__(self, model_name: str, name: str, renamed_to: str | None = None) -> None:
         super().__init__(model_name, name)
         self.renamed_to = renamed_to
@@ -170,6 +181,16 @@ class DeferredRemoveField(RemoveField):
 
 
 class DeferredDeleteModel(DeleteModel):
+    """Delete a model now, and drop its table after the rollout.
+
+    Before the rollout it drops the table's own foreign key constraints. Automatic many-to-many tables are
+    handled in the same way.
+
+    ```python
+    DeferredDeleteModel(name="OldThing")
+    ```
+    """
+
     def database_forwards(self, app_label: str, schema_editor: BaseDatabaseSchemaEditor, from_state: ProjectState, to_state: ProjectState) -> None:
         model = from_state.apps.get_model(app_label, self.name)
 
@@ -213,6 +234,16 @@ def single_column_pk(model: type[models.Model]) -> models.Field:
 
 
 class DeferredRenameModel(RenameModel):
+    """Rename a model and its table, and leave a view with the old name until after the rollout.
+
+    Raises `ValueError` if the model isn't eligible. Needs the dependency
+    `("deferred_migrations", "0002_modelrename")`.
+
+    ```python
+    DeferredRenameModel(old_name="Gadget", new_name="Gizmo")
+    ```
+    """
+
     # Never calls super(): Django's RenameModel would rename the table with no view and re-create the foreign keys pointing at it.
     def database_forwards(self, app_label: str, schema_editor: BaseDatabaseSchemaEditor, from_state: ProjectState, to_state: ProjectState) -> None:
         new_model = to_state.apps.get_model(app_label, self.new_name)
@@ -256,6 +287,19 @@ class DeferredRenameModel(RenameModel):
 
 
 class InstallColumnSync(Operation):
+    """Add a trigger that keeps two columns in sync until after the rollout.
+
+    In the SQL, `{from}` and `{to}` stand for the two columns. Follow it with `BackfillColumnSync` in a later
+    migration.
+
+    :param model_name: The model both fields are on.
+    :param from_field: The old field.
+    :param to_field: The new field. It must not have a `db_default`.
+    :param forwards_sql: An SQL expression that gives the new value from the old one.
+    :param backwards_sql: An SQL expression that gives the old value from the new one. Pass `None` to let old
+        code see stale values in rows that new code writes.
+    """
+
     reversible = True
 
     def __init__(self, model_name: str, from_field: str, to_field: str, forwards_sql: str, backwards_sql: str | None) -> None:
@@ -304,6 +348,16 @@ class InstallColumnSync(Operation):
 
 
 class BackfillColumnSync(Operation):
+    """Fill the new column of an `InstallColumnSync` for existing rows, in batches.
+
+    It only writes rows that differ, so it can be interrupted and run again. Reversing it does nothing.
+
+    :param model_name: The model both fields are on.
+    :param from_field: The old field.
+    :param to_field: The new field.
+    :param forwards_sql: The same SQL as the matching `InstallColumnSync`.
+    """
+
     reversible = True
 
     def __init__(self, model_name: str, from_field: str, to_field: str, forwards_sql: str) -> None:
@@ -348,6 +402,15 @@ def row_placeholders(schema_editor: BaseDatabaseSchemaEditor, model: type[models
 
 
 class InstallNotNullFill(Operation):
+    """Add a trigger that replaces NULL in a column until after the rollout.
+
+    Follow it with `BackfillNotNull` and `SetNotNull` in a later migration.
+
+    :param model_name: The model the field is on.
+    :param name: The field to fill.
+    :param fill_sql: An SQL expression for the value. `{field_name}` stands for another field of the same row.
+    """
+
     reversible = True
 
     def __init__(self, model_name: str, name: str, fill_sql: str) -> None:
@@ -395,6 +458,15 @@ class InstallNotNullFill(Operation):
 
 
 class BackfillNotNull(Operation):
+    """Fill the NULLs that existing rows have in a column, in batches.
+
+    It can be interrupted and run again. Reversing it does nothing.
+
+    :param model_name: The model the field is on.
+    :param name: The field to fill.
+    :param fill_sql: The same SQL as the matching `InstallNotNullFill`.
+    """
+
     reversible = True
 
     def __init__(self, model_name: str, name: str, fill_sql: str) -> None:
@@ -432,6 +504,15 @@ class BackfillNotNull(Operation):
 
 
 class SetNotNull(AlterField):
+    """Make a column `NOT NULL` without scanning the table under a strong lock.
+
+    The field must match the current one in everything except `null`, or it raises `ValueError`.
+
+    ```python
+    SetNotNull(model_name="lead", name="source", field=models.CharField(max_length=50))
+    ```
+    """
+
     def state_forwards(self, app_label: str, state: ProjectState) -> None:
         current = state.models[app_label, self.model_name_lower].fields[self.name]
 
@@ -494,6 +575,16 @@ class SetNotNull(AlterField):
 
 
 class AddIndexConcurrently(DjangoAddIndexConcurrently):
+    """Add an index without blocking writes.
+
+    Unlike Django's operation of the same name, it can be run again after an interruption. It skips an index
+    that is already built, and replaces a half-built one.
+
+    ```python
+    AddIndexConcurrently(model_name="invoice", index=models.Index(fields=["channel"], name="invoice_channel_idx"))
+    ```
+    """
+
     def database_forwards(self, app_label: str, schema_editor: BaseDatabaseSchemaEditor, from_state: ProjectState, to_state: ProjectState) -> None:
         self._ensure_not_in_transaction(schema_editor)
         model = to_state.apps.get_model(app_label, self.model_name)
@@ -503,6 +594,14 @@ class AddIndexConcurrently(DjangoAddIndexConcurrently):
 
 
 class AddConstraintConcurrently(NotInTransactionMixin, AddConstraint):
+    """Add a unique or check constraint without blocking writes while it is built or checked.
+
+    If a unique constraint can't be built, the half-built index is removed before the error is raised.
+
+    :param model_name: The model to add the constraint to.
+    :param constraint: A `UniqueConstraint` or `CheckConstraint`. Anything else raises `ValueError`.
+    """
+
     def __init__(self, model_name: str, constraint: models.BaseConstraint) -> None:
         if not isinstance(constraint, (models.UniqueConstraint, models.CheckConstraint)):
             raise ValueError(f"AddConstraintConcurrently builds a UniqueConstraint or CheckConstraint, not {constraint.__class__.__name__}. Use AddConstraint for {constraint.name}.")  # noqa: TRY004
@@ -540,6 +639,16 @@ class AddConstraintConcurrently(NotInTransactionMixin, AddConstraint):
 
 
 class AddFieldConcurrently(NotInTransactionMixin, AddField):
+    """Add a field, then build its index, unique constraint or foreign key without blocking writes for long.
+
+    Many-to-many and primary key fields raise `ValueError`.
+
+    :param model_name: The model to add the field to.
+    :param name: The name of the new field.
+    :param field: The field to add.
+    :param preserve_default: As for Django's `AddField`.
+    """
+
     def __init__(self, model_name: str, name: str, field: models.Field, preserve_default: bool = True) -> None:
         if field.many_to_many or field.primary_key:
             raise ValueError(f"AddFieldConcurrently cannot add {model_name}.{name}: many-to-many and primary key fields have no index or constraint to build concurrently. Use AddField.")
@@ -615,6 +724,15 @@ def stored_as(constraint: models.BaseConstraint) -> str:
 
 # A non-atomic migration interrupted after the drop is re-run from its first operation, where a plain RemoveConstraint would fail on the constraint it already dropped.
 class RemoveConstraintIfExists(RemoveConstraint):
+    """Remove a constraint, or do nothing if it has already gone.
+
+    Unlike Django's `RemoveConstraint`, it can go in an `atomic = False` migration.
+
+    ```python
+    RemoveConstraintIfExists(model_name="report", name="report_title_uniq")
+    ```
+    """
+
     def database_forwards(self, app_label: str, schema_editor: BaseDatabaseSchemaEditor, from_state: ProjectState, to_state: ProjectState) -> None:
         model = from_state.apps.get_model(app_label, self.model_name)
 

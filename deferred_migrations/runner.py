@@ -52,6 +52,19 @@ class MigrationKeys:
 
 @dataclass
 class RunResult:
+    """What a run of the queue did.
+
+    Every attribute except `failed` and `lock_held_elsewhere` is a list of `DeferredOperation` rows.
+
+    :ivar ran: Rows that ran.
+    :ivar would_run: Rows that would run. Only filled when `dry_run` is true.
+    :ivar failed: The row that failed and stopped the run, or `None`.
+    :ivar blocked: Rows waiting for a trigger or view drop on the same table.
+    :ivar skipped: Rows somebody skipped with `deferred_migrations_resolve`.
+    :ivar unknown: Rows whose migration isn't applied, or isn't in the running code.
+    :ivar lock_held_elsewhere: Whether another run was in progress, so this one did nothing.
+    """
+
     ran: list[DeferredOperation] = field(default_factory=list)
     would_run: list[DeferredOperation] = field(default_factory=list)
     failed: DeferredOperation | None = None
@@ -108,6 +121,16 @@ def run_order(row: DeferredOperation) -> tuple[bool, int]:
 
 
 def run_deferred_operations(using: str = DEFAULT_DB_ALIAS, wait_before_seconds: int = 0, dry_run: bool = False, migration_keys: MigrationKeys | None = None, sleep: Callable[[float], None] = time.sleep) -> RunResult:
+    """Run the queued drops, as `migrate_post_deploy` does.
+
+    It stops at the first row that fails and returns it as `failed`, rather than raising.
+
+    :param using: The database whose queue to run.
+    :param wait_before_seconds: How long to wait first, if there is anything to run.
+    :param dry_run: Run nothing, and return the rows that would run.
+    :param migration_keys: For tests. The migrations to treat as known and applied.
+    :param sleep: For tests. Called in place of `time.sleep`.
+    """
     connection = connections[using]
     result = RunResult()
 
@@ -166,6 +189,10 @@ def execute_row(connection: BaseDatabaseWrapper, row: DeferredOperation, sleep: 
 
 
 def describe_run_result(result: RunResult) -> list[str]:
+    """Describe a result in the lines `migrate_post_deploy` prints. Empty if there was nothing in the queue.
+
+    :param result: What `run_deferred_operations` returned.
+    """
     lines: list[str] = []
 
     if result.lock_held_elsewhere:

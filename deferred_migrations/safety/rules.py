@@ -48,6 +48,7 @@ from deferred_migrations.operations import InstallColumnSync
 from deferred_migrations.operations import InstallNotNullFill
 from deferred_migrations.operations import RemoveConstraintIfExists
 from deferred_migrations.operations import SetNotNull
+from deferred_migrations.safety.findings import DOCS
 from deferred_migrations.safety.findings import RULE_IDS
 from deferred_migrations.safety.findings import Finding
 from deferred_migrations.safety.names import ModelKey
@@ -524,13 +525,18 @@ def index_rule(context: OperationContext) -> list[Finding]:
             return [context.finding("E102", f"AlterField({operation.model_name!r}, {operation.name!r}) adds a primary key while blocking reads and writes. Build the unique index concurrently, handle NOT NULL separately, then attach it with ADD CONSTRAINT ... PRIMARY KEY USING INDEX.")]
 
         if unique_added:
-            return [context.finding("E102", f"AlterField({operation.model_name!r}, {operation.name!r}) adds a unique constraint while blocking writes. Build the unique index concurrently first: CREATE UNIQUE INDEX CONCURRENTLY, then ADD CONSTRAINT ... UNIQUE USING INDEX (see the README recipe).")]
+            return [
+                context.finding(
+                    "E102",
+                    f"AlterField({operation.model_name!r}, {operation.name!r}) adds a unique constraint while blocking writes. Build the unique index concurrently first: CREATE UNIQUE INDEX CONCURRENTLY, then ADD CONSTRAINT ... UNIQUE USING INDEX (see {DOCS}/guides/indexes-constraints/#make-an-existing-field-unique).",
+                )
+            ]
 
         if plain_index_added:
             return [context.finding("E102", f"AlterField({operation.model_name!r}, {operation.name!r}) builds an index while blocking writes. Add it without the index, then AddIndexConcurrently.")]
 
         if fk_constraint_added:
-            return [context.finding("E102", f"AlterField({operation.model_name!r}, {operation.name!r}) adds a foreign key constraint while blocking writes. Add it NOT VALID, then VALIDATE CONSTRAINT (see the README FK recipe).")]
+            return [context.finding("E102", f"AlterField({operation.model_name!r}, {operation.name!r}) adds a foreign key constraint while blocking writes. Add it NOT VALID, then VALIDATE CONSTRAINT (see {DOCS}/guides/indexes-constraints/#add-a-foreign-key-constraint-to-an-existing-field).")]
 
         if creates_index(new) and not isinstance(old, models.ForeignKey) and not isinstance(new, models.ForeignKey):
             old_base = parse_type(old.db_type(context.connection) or "")[0]
@@ -559,7 +565,7 @@ def constraint_rule(context: OperationContext) -> list[Finding]:
         new = {tuple(entry) for entry in operation.option_value or set()}
 
         if new - old:
-            return [context.finding("E103", f"{operation.__class__.__name__} on {operation.name} builds an index under a lock. Use a concurrent index (see the README recipe).")]
+            return [context.finding("E103", f"{operation.__class__.__name__} on {operation.name} builds an index under a lock. Use a concurrent index (see {DOCS}/guides/indexes-constraints/#other-changes-to-an-existing-field).")]
 
     return []
 

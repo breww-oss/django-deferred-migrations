@@ -39,6 +39,7 @@ classifiers = [
 rich = ["rich>=15"]
 
 [project.urls]
+Documentation = "https://breww-oss.github.io/django-deferred-migrations/"
 Homepage = "https://github.com/breww-oss/django-deferred-migrations"
 Source = "https://github.com/breww-oss/django-deferred-migrations"
 Changelog = "https://github.com/breww-oss/django-deferred-migrations/blob/main/CHANGELOG.md"
@@ -64,6 +65,11 @@ dev = [
     "rich>=15",
     "python-semantic-release>=10,<11",
     "zizmor==1.33.1",
+]
+# Zensical is in beta, so it is pinned exactly and Renovate proposes each update.
+docs = [
+    "zensical==0.1.6",
+    "mkdocstrings-python==2.0.11",
 ]
 
 [tool.pytest.ini_options]

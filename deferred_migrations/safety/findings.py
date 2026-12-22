@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-DOCS = "https://github.com/breww-oss/django-deferred-migrations/blob/main/README.md"
+DOCS = "https://breww-oss.github.io/django-deferred-migrations"
 RULE_IDS = frozenset({"E001", "E002", "E003", "E004", "E005", "E006", "E007", "E008", "E009", "E010", "E011", "E012", "E013", "E014", "E101", "E102", "E103", "E104", "E105", "E106", "E107"})
 
 
@@ -14,4 +14,4 @@ class Finding:
 
     def format(self) -> str:
         location = f"{self.app_label}.{self.migration_name}" if self.operation_index is None else f"{self.app_label}.{self.migration_name}[{self.operation_index}]"
-        return f"{location} deferred_migrations.{self.rule_id}: {self.message} (see {DOCS}#{self.rule_id.lower()})"
+        return f"{location} deferred_migrations.{self.rule_id}: {self.message} (see {DOCS}/reference/checks/#{self.rule_id.lower()})"

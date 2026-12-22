@@ -10,7 +10,7 @@ This is the one thing most likely to fail your first pull request. CI lints ever
 type(optional scope): short summary in the imperative
 ```
 
-For example, `fix: keep the lock timeout when a retry reconnects` or `docs(readme): explain the queue runner`. The header can be at most 100 characters.
+For example, `fix: keep the lock timeout when a retry reconnects` or `docs: explain the queue runner`. The header can be at most 100 characters.
 
 The allowed types are `build`, `ci`, `docs`, `feat`, `fix`, `perf`, `refactor`, `revert`, `style`, `test` and `chore`.
 
@@ -75,6 +75,24 @@ uv run ruff format .
 
 CI runs `uv run ruff format --check .`, so commit the formatted result. If you change anything under `.github/`, also run `uv run zizmor .github`, which CI uses to audit the workflows.
 
+### Documentation
+
+The documentation is Markdown in `docs/`, built with [Zensical](https://zensical.org). Preview it while you edit:
+
+```sh
+uv run --group docs zensical serve
+```
+
+The API reference comes from docstrings. CI fails on broken links, so check before you push:
+
+```sh
+uv run --group docs zensical build --clean --strict
+```
+
+Merging to `main` publishes the site. It describes the latest release, so document a change in the pull request that makes it, and add a "Changed in" note where behaviour differs between versions.
+
+Check messages in released versions link to anchors in the README, such as `README.md#e001`. Keep the README's table of checks, and add new rules only to `docs/reference/checks.md`.
+
 ## Before you start
 
 - **Small fixes:** open a pull request directly.
@@ -84,5 +102,5 @@ CI runs `uv run ruff format --check .`, so commit the formatted result. If you c
 ## Pull requests
 
 - Add or update tests for any change in behaviour. A bug fix should come with a test that fails without it.
-- Update the README when you change something it documents.
+- Update `docs/` when you change something it documents, and the README if the quickstart changes. If you add or change a check, update the packaged skill in `deferred_migrations/skills/` too.
 - Keep a pull request to one change. Unrelated fixes are easier to review and release separately.

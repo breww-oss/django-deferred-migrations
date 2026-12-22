@@ -9,3 +9,6 @@ build/
 .ruff_cache/
 .coverage
 htmlcov/
+# Zensical
+/site/
+/.cache/
