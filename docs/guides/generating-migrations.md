@@ -75,13 +75,13 @@ python manage.py check_deploy_safety
 
 It prints `Needs a decision` for everything else, and `Not changed` with a reason for a file it can't edit reliably, for example one that imports `RemoveField` directly.
 
-To limit it, pass an app label and optionally a migration. The migration must be the full name:
+To limit it, pass an app label and optionally a migration. The start of the migration's name is enough if only one matches:
 
 ```sh
-python manage.py fix_deploy_safety sales 0002_remove_invoice_legacy_ref
+python manage.py fix_deploy_safety sales 0002
 ```
 
-A short name such as `0002` matches nothing, and the command then prints nothing and exits 0.
+An app or migration that doesn't exist is an error. *Changed in 1.1.1:* before that, only the full name worked, and anything else did nothing and exited 0.
 
 !!! note
     "Not applied" means not applied to the database you're connected to. If a migration has already run in production, don't edit it, even if your local database hasn't applied it. [Move the baseline](adopting.md#baselines) instead.

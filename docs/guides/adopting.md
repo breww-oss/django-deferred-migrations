@@ -34,7 +34,7 @@ The command keeps existing files. To move them all to the latest migration, pass
 python manage.py deferred_migrations_baseline --app sales --overwrite
 ```
 
-Check that the output mentions the app. A label that doesn't exist writes nothing, prints nothing and exits 0.
+It stops with an error if the app doesn't exist, has no migrations or is a third-party app. *Changed in 1.1.1:* before that, it did nothing and exited 0.
 
 !!! warning
     Moving a baseline hides unsafe migrations that haven't been deployed yet. Run `check_deploy_safety` before you use `--overwrite`.

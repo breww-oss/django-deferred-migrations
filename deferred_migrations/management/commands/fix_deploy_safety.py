@@ -3,9 +3,12 @@ from argparse import ArgumentParser
 from collections import Counter
 from pathlib import Path
 
+from django.apps import apps
 from django.core.management import BaseCommand
+from django.core.management import CommandError
 from django.db import DEFAULT_DB_ALIAS
 from django.db import connections
+from django.db.migrations.exceptions import AmbiguityError
 from django.db.migrations.loader import MigrationLoader
 from django.db.migrations.operations import DeleteModel
 from django.db.migrations.operations import RemoveConstraint
@@ -31,9 +34,21 @@ class Command(BaseCommand):
 
     def handle(self, *args: str, app_label: str | None, migration_name: str | None, database: str, **options: object) -> None:
         loader = MigrationLoader(None, ignore_no_migrations=True)
+
+        if app_label is not None:
+            self.check_app_label(app_label)
+
+        if migration_name is not None:
+            migration_name = self.full_migration_name(loader, app_label, migration_name)
+
         # A loader without a connection reports nothing as applied, so read that from the database; the fixer must never edit a migration that has already run.
         applied = set(MigrationLoader(connections[database], ignore_no_migrations=True).applied_migrations)
         findings = [finding for finding in check_installed_project(applied, database) if (app_label is None or finding.app_label == app_label) and (migration_name is None or finding.migration_name == migration_name)]
+
+        if not findings:
+            self.stdout.write("Nothing to fix.")
+            return
+
         by_migration: dict[tuple[str, str], Counter[str]] = {}
         outside_transaction: dict[tuple[str, str], bool] = {}
         removal_findings = Counter((finding.app_label, finding.migration_name, finding.rule_id) for finding in findings if finding.rule_id in ("E001", "E002"))
@@ -80,3 +95,21 @@ class Command(BaseCommand):
             if result.changed:
                 path.write_text(result.source)
                 self.stdout.write(f"Fixed {key[0]}.{key[1]}")
+
+    def check_app_label(self, app_label: str) -> None:
+        try:
+            apps.get_app_config(app_label)
+        except LookupError as error:
+            raise CommandError(str(error)) from error
+
+    # As Django's own commands do, take the start of a name when only one migration has it.
+    def full_migration_name(self, loader: MigrationLoader, app_label: str, prefix: str) -> str:
+        if (app_label, prefix) in loader.graph.nodes:
+            return prefix
+
+        try:
+            return loader.get_migration_by_prefix(app_label, prefix).name
+        except AmbiguityError as error:
+            raise CommandError(f"More than one migration matches '{prefix}' in app '{app_label}'. Please be more specific.") from error
+        except KeyError as error:
+            raise CommandError(f"Cannot find a migration matching '{prefix}' from app '{app_label}'.") from error

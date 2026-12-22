@@ -53,7 +53,7 @@ python manage.py fix_deploy_safety [app_label] [migration_name]
 | Option | Default | What it does |
 |---|---|---|
 | `app_label` | All apps | Only this app |
-| `migration_name` | All migrations | Only this migration, by its full name |
+| `migration_name` | All migrations | Only this migration. The start of its name is enough if only one matches |
 | `--database` | `default` | Migrations applied to this database are never edited |
 
 ## `deferred_migrations_baseline`
