@@ -2,6 +2,55 @@
 
 <!-- version list -->
 
+## v1.1.1 (2026-12-23)
+
+### Chores
+
+- **deps**: Lock file maintenance
+  ([#87](https://github.com/breww-oss/django-deferred-migrations/pull/87),
+  [`ff751f2`](https://github.com/breww-oss/django-deferred-migrations/commit/ff751f28ebf3029adc5fea6c110cc5632db30032))
+
+- **deps**: Lock file maintenance
+  ([#81](https://github.com/breww-oss/django-deferred-migrations/pull/81),
+  [`4c9ffd0`](https://github.com/breww-oss/django-deferred-migrations/commit/4c9ffd0cac704fa57b3be5ee62f4518909611e23))
+
+- **deps**: Update ruff to v0.17.7
+  ([#85](https://github.com/breww-oss/django-deferred-migrations/pull/85),
+  [`a216205`](https://github.com/breww-oss/django-deferred-migrations/commit/a216205f7c068889c1b8dac0c2776ec9e061b6c1))
+
+- **deps**: Update uv to v0.13.13
+  ([#82](https://github.com/breww-oss/django-deferred-migrations/pull/82),
+  [`55401c4`](https://github.com/breww-oss/django-deferred-migrations/commit/55401c4fc8a6ef44a033842ae82c7b894310fa46))
+
+- **deps**: Update uv to v0.13.15
+  ([#86](https://github.com/breww-oss/django-deferred-migrations/pull/86),
+  [`490c9cf`](https://github.com/breww-oss/django-deferred-migrations/commit/490c9cf4f86dcefab31570a0d9a984c47ed6cc9e))
+
+### Continuous Integration
+
+- Build and publish the documentation
+  ([#89](https://github.com/breww-oss/django-deferred-migrations/pull/89),
+  [`a0d00d2`](https://github.com/breww-oss/django-deferred-migrations/commit/a0d00d28bcf1c31960b7df3b500918dc320676b7))
+
+- **deps**: Update github actions
+  ([#83](https://github.com/breww-oss/django-deferred-migrations/pull/83),
+  [`45d4fd6`](https://github.com/breww-oss/django-deferred-migrations/commit/45d4fd60705681478fbb5dc3b05eb2901959269d))
+
+- **deps**: Update github/codeql-action action to v4.39.6
+  ([#84](https://github.com/breww-oss/django-deferred-migrations/pull/84),
+  [`8e39a16`](https://github.com/breww-oss/django-deferred-migrations/commit/8e39a160b4fcb27d1c79c05207803a176236c832))
+
+- **deps**: Update github/codeql-action action to v4.39.7
+  ([#88](https://github.com/breww-oss/django-deferred-migrations/pull/88),
+  [`d20733a`](https://github.com/breww-oss/django-deferred-migrations/commit/d20733abd4b166aad9e7f7bfcbf20ed03cad641d))
+
+### Documentation
+
+- Move the documentation to a Zensical site
+  ([#89](https://github.com/breww-oss/django-deferred-migrations/pull/89),
+  [`a0d00d2`](https://github.com/breww-oss/django-deferred-migrations/commit/a0d00d28bcf1c31960b7df3b500918dc320676b7))
+
+
 ## v1.1.0 (2026-12-03)
 
 ### Bug Fixes
