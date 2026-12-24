@@ -68,7 +68,7 @@ dev = [
 ]
 # Zensical is in beta, so it is pinned exactly and Renovate proposes each update.
 docs = [
-    "zensical==0.1.6",
+    "zensical==0.1.7",
     "mkdocstrings-python==2.0.11",
 ]
 
