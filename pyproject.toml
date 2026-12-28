@@ -69,7 +69,7 @@ dev = [
 # Zensical is in beta, so it is pinned exactly and Renovate proposes each update.
 docs = [
     "zensical==0.1.6",
-    "mkdocstrings-python==2.0.11",
+    "mkdocstrings-python==2.0.12",
 ]
 
 [tool.pytest.ini_options]
